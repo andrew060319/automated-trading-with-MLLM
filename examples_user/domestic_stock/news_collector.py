@@ -96,7 +96,7 @@ def _fetch_page(stock_code: str, page: int) -> list[dict] | None:
 
 def get_stock_news(
     stock_code: str,
-    max_items: int = 8,
+    max_items: int = 5,
     days: int = 3,
 ) -> list[dict]:
     """

@@ -23,7 +23,9 @@ from domestic_stock_functions import (
     volume_rank,
     inquire_price,
     inquire_daily_itemchartprice,
+    investor_trade_by_stock_daily,
 )
+from news_collector import get_stock_news
 
 # ═══════════════════════════════════════════════════════════════════
 #  파라미터 상수 (여기서만 바꾸면 됩니다)
@@ -31,7 +33,7 @@ from domestic_stock_functions import (
 
 # ── 1단 게이트 필터 ──────────────────────────────────────────────
 MIN_TRADE_AMOUNT  = 100_0000_0000    # 거래대금 하한선 (원): 100억
-MIN_MARKET_CAP    = 3000_0000_0000   # 시가총액 하한선 (원): 3000억
+MIN_MARKET_CAP    = 1000_0000_0000   # 시가총액 하한선 (원): 1000억
 
 # ── 2단 랭킹 가중치 (합계 = 1.0) ────────────────────────────────
 W_CHANGE_RATE     = 0.30             # 등락률 가중치
@@ -45,8 +47,19 @@ CANDLE_LOOKBACK   = 120              # 일봉 조회 캘린더 일수 (영업일
 # ── 이평선 정배열 보너스 ─────────────────────────────────────────
 W_MA_ALIGN_BONUS  = 0.1              # 정배열(MA5>MA20>MA60) 시 기존 score에 가산
 
+# ── 수급 가점 ────────────────────────────────────────────────────
+W_SUPPLY          = 0.2              # 외국인/기관 수급 점수 가중치
+SUPPLY_DAYS       = 5                # 수급 집계 기간 (영업일)
+
 # ── 출력 ─────────────────────────────────────────────────────────
 TOP_N             = 20               # 최종 후보 수
+
+# ── 일봉 보관 ────────────────────────────────────────────────────
+CANDLE_STORE_DAYS = 15               # LLM 전달용 일봉 보관 일수 (영업일)
+
+# ── 뉴스 수집 ────────────────────────────────────────────────────
+NEWS_MAX_ITEMS    = 8                # 종목당 최대 뉴스 건수
+NEWS_DAYS         = 3                # 최근 N일 이내 기사만 수집
 
 # ── API 딜레이 (모의투자 호출 제한 대응) ─────────────────────────
 API_DELAY         = 1.0              # 초 (rate limit: EGW00201 방지)
@@ -253,6 +266,34 @@ def calc_macd(close: pd.Series):
     return _last(macd_line), _last(signal_line), _last(hist), cross
 
 
+def fetch_supply_data(iscd: str, date_str: str) -> tuple:
+    """종목별 최근 SUPPLY_DAYS 영업일 외국인·기관 순매수 수량 합계 반환.
+    실패 시 (0.0, 0.0) 반환하고 파이프라인은 계속 진행."""
+    try:
+        df1, _ = investor_trade_by_stock_daily(
+            fid_cond_mrkt_div_code="J",
+            fid_input_iscd=iscd,
+            fid_input_date_1=date_str,
+            fid_org_adj_prc="",
+            fid_etc_cls_code="",
+            max_depth=1,
+        )
+        if df1 is None or df1.empty:
+            return 0.0, 0.0
+        df1 = df1.copy()
+        if 'stck_bsop_date' in df1.columns:
+            df1 = df1.sort_values('stck_bsop_date', ascending=False)
+        df1 = df1.head(SUPPLY_DAYS)
+        frgn = pd.to_numeric(df1.get('frgn_ntby_qty', pd.Series([0], dtype=float)),
+                             errors='coerce').fillna(0).sum()
+        inst = pd.to_numeric(df1.get('orgn_ntby_qty', pd.Series([0], dtype=float)),
+                             errors='coerce').fillna(0).sum()
+        return float(frgn), float(inst)
+    except Exception as e:
+        logger.warning("수급 조회 오류 (%s): %s", iscd, e)
+        return 0.0, 0.0
+
+
 def minmax(s: pd.Series) -> pd.Series:
     """Min-max 정규화 (0~1)"""
     lo, hi = s.min(), s.max()
@@ -271,6 +312,7 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
     ma5s, ma20s, ma60s = [], [], []
     rsi14s = []
     macds, macd_signals, macd_hists, macd_crosses = [], [], [], []
+    candles_store = []  # 종목별 일봉 dict 리스트 (과거→최신 순)
 
     def _append_nan():
         atrs.append(float('nan'));    vsurges.append(float('nan'))
@@ -278,6 +320,11 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
         rsi14s.append(float('nan'))
         macds.append(float('nan'));   macd_signals.append(float('nan'))
         macd_hists.append(float('nan')); macd_crosses.append('none')
+        candles_store.append([])
+
+    # 일봉에서 추출할 필드 (순서 = 과거→최신)
+    _CANDLE_FIELDS = ['stck_bsop_date', 'stck_clpr', 'stck_hgpr', 'stck_lwpr',
+                      'acml_vol', 'prdy_ctrt']
 
     for iscd in df['iscd']:
         try:
@@ -305,21 +352,35 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
             macds.append(m); macd_signals.append(ms)
             macd_hists.append(mh); macd_crosses.append(mc)
 
+            # ── 일봉 보관: 최근 CANDLE_STORE_DAYS 영업일, 과거→최신 순 ──
+            tail = df_c.tail(CANDLE_STORE_DAYS).copy()
+            for f in ['stck_clpr', 'stck_hgpr', 'stck_lwpr', 'acml_vol']:
+                if f in tail.columns:
+                    tail[f] = pd.to_numeric(tail[f], errors='coerce')
+            if 'prdy_ctrt' in tail.columns:
+                tail['prdy_ctrt'] = pd.to_numeric(tail['prdy_ctrt'], errors='coerce')
+            else:
+                tail['prdy_ctrt'] = close.tail(CANDLE_STORE_DAYS).pct_change() * 100
+            avail = [f for f in _CANDLE_FIELDS if f in tail.columns]
+            candles_store.append(tail[avail].to_dict('records'))
+
         except Exception as e:
             logger.warning("일봉 오류 (%s): %s", iscd, e)
             _append_nan()
 
     df = df.copy()
-    df['atr']          = atrs
-    df['volume_surge'] = vsurges
-    df['ma5']          = ma5s
-    df['ma20']         = ma20s
-    df['ma60']         = ma60s
-    df['rsi14']        = rsi14s
-    df['macd']         = macds
-    df['macd_signal']  = macd_signals
-    df['macd_hist']    = macd_hists
-    df['macd_cross']   = macd_crosses
+    df['atr']           = atrs
+    df['volume_surge']  = vsurges
+    df['ma5']           = ma5s
+    df['ma20']          = ma20s
+    df['ma60']          = ma60s
+    df['rsi14']         = rsi14s
+    df['macd']          = macds
+    df['macd_signal']   = macd_signals
+    df['macd_hist']     = macd_hists
+    df['macd_cross']    = macd_crosses
+    # dropna 전에 추가해야 행 제거 시 함께 정렬됨
+    df['daily_candles'] = candles_store
 
     df = df.dropna(subset=['atr', 'volume_surge']).reset_index(drop=True)
 
@@ -339,13 +400,55 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
         axis=1
     )
 
+    # ── 수급 데이터 수집 (Gate 통과 종목에만 적용) ───────────────
+    logger.info("수급 데이터 조회 중 (%d종목)...", len(df))
+    frgn_nets, inst_nets = [], []
+    for iscd in df['iscd']:
+        frgn, inst = fetch_supply_data(iscd, date_end)
+        frgn_nets.append(frgn)
+        inst_nets.append(inst)
+        time.sleep(API_DELAY)
+
+    df['foreign_net_5d'] = frgn_nets
+    df['inst_net_5d']    = inst_nets
+
+    # 수급 점수: [-1, +1] 정규화 후 50:50 가중합 (순매도 종목은 음수 기여)
+    frgn_norm = 2 * minmax(df['foreign_net_5d']) - 1
+    inst_norm = 2 * minmax(df['inst_net_5d']) - 1
+    df['supply_score'] = 0.5 * frgn_norm + 0.5 * inst_norm
+
     df['score'] = (
         W_CHANGE_RATE  * minmax(df['change_rate'].clip(lower=0)) +
         W_ATR          * minmax(df['atr']) +
         W_VOLUME_SURGE * minmax(df['volume_surge']) +
-        df['ma_aligned'].astype(float) * W_MA_ALIGN_BONUS
+        df['ma_aligned'].astype(float) * W_MA_ALIGN_BONUS +
+        W_SUPPLY       * df['supply_score']
     )
     return df.sort_values('score', ascending=False).head(TOP_N).reset_index(drop=True)
+
+
+# ────────────────────────────────────────────────────────────────────
+# 뉴스 수집
+# ────────────────────────────────────────────────────────────────────
+
+def collect_news(df: pd.DataFrame) -> pd.DataFrame:
+    """상위 종목별 뉴스 수집 후 'news' 컬럼 추가.
+    각 셀: [{"title", "date", "source", "url"}, ...] (최신순)
+    수집 실패 종목은 빈 리스트.
+    """
+    logger.info("뉴스 수집 중 (%d종목, 최근 %d일, 건당 최대 %d건)...",
+                len(df), NEWS_DAYS, NEWS_MAX_ITEMS)
+    news_col = []
+    for iscd in df['iscd']:
+        items = get_stock_news(iscd, max_items=NEWS_MAX_ITEMS, days=NEWS_DAYS)
+        news_col.append(items)
+        logger.debug("%s 뉴스 %d건", iscd, len(items))
+
+    df = df.copy()
+    df['news'] = news_col
+    total = sum(len(n) for n in news_col)
+    logger.info("뉴스 수집 완료: 총 %d건", total)
+    return df
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -372,9 +475,9 @@ def _wrjust(s: str, w: int) -> str:
 def print_result(df: pd.DataFrame, ts: datetime) -> None:
     # 컬럼 표시 너비 (터미널 기준, 한글 2칸)
     C = dict(no=3, iscd=8, name=20, price=10, chg=8,
-             tamt=12, mktcap=10, atr=9, vsurge=8, rsi=6, align=6, score=6)
+             tamt=12, mktcap=10, atr=9, vsurge=8, rsi=6, align=6, supply=6, score=6)
     SEP = '  '
-    W   = sum(C.values()) + (len(C) - 1) * len(SEP)  # 128
+    W   = sum(C.values()) + (len(C) - 1) * len(SEP)
 
     def row(*cells):
         return SEP.join(cells)
@@ -383,7 +486,7 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
     print(f"  KIS 국내주식 스크리너  |  기준시각: {ts.strftime('%Y-%m-%d %H:%M')}")
     print(f"  거래대금 ≥ {MIN_TRADE_AMOUNT/1e8:.0f}억  |  시총 ≥ {MIN_MARKET_CAP/1e8:.0f}억  |  상위 {TOP_N}종목")
     print(f"  가중치: 등락률 {W_CHANGE_RATE:.0%} / ATR {W_ATR:.0%} / 거래량급증 {W_VOLUME_SURGE:.0%}  "
-          f"|  정배열 보너스 +{W_MA_ALIGN_BONUS}")
+          f"|  정배열 보너스 +{W_MA_ALIGN_BONUS}  |  수급 가점 ×{W_SUPPLY} ({SUPPLY_DAYS}일)")
     print(f"{'='*W}")
     print(row(
         _wrjust('#',            C['no']),
@@ -397,13 +500,17 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
         _wrjust('급증배율',     C['vsurge']),
         _wrjust('RSI',          C['rsi']),
         _wrjust('정배열',       C['align']),
+        _wrjust('수급',         C['supply']),
         _wrjust('점수',         C['score']),
     ))
     print('-' * W)
     for i, r in df.iterrows():
-        mktcap_eok = r.get('market_cap', 0) / 1e8
-        rsi_str    = f"{r['rsi14']:.1f}" if pd.notna(r.get('rsi14')) else 'N/A'
-        align_str  = 'O' if r.get('ma_aligned') else 'X'
+        mktcap_eok  = r.get('market_cap', 0) / 1e8
+        rsi_str     = f"{r['rsi14']:.1f}" if pd.notna(r.get('rsi14')) else 'N/A'
+        align_str   = 'O' if r.get('ma_aligned') else 'X'
+        frgn_arrow  = '▲' if r.get('foreign_net_5d', 0) > 0 else '▼'
+        inst_arrow  = '▲' if r.get('inst_net_5d',    0) > 0 else '▼'
+        supply_str  = f"외{frgn_arrow}기{inst_arrow}"
         print(row(
             _wrjust(str(i + 1),                          C['no']),
             _wrjust(r['iscd'],                           C['iscd']),
@@ -416,6 +523,7 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
             _wrjust(f"{r['volume_surge']:.2f}x",         C['vsurge']),
             _wrjust(rsi_str,                             C['rsi']),
             _wrjust(align_str,                           C['align']),
+            _wrjust(supply_str,                          C['supply']),
             _wrjust(f"{r['score']:.4f}",                 C['score']),
         ))
     print('=' * W)
@@ -453,8 +561,27 @@ def main():
         logger.warning("점수화 후 종목 없음")
         return
 
+    # 뉴스 수집 (상위 TOP_N 종목 대상)
+    result = collect_news(result)
+
     # 출력
     print_result(result, ts)
+
+    # ── 일봉 데이터 검증 출력 (1위 종목) ────────────────────────
+    sample = result.iloc[0]
+    candles = sample.get('daily_candles', [])
+    print(f"\n[일봉 검증] {sample['name']} ({sample['iscd']}) — {len(candles)}개 (과거→최신 순)")
+    print(f"{'날짜':<12} {'종가':>8} {'고가':>8} {'저가':>8} {'거래량':>12} {'등락률':>7}")
+    print('-' * 58)
+    for c in candles:
+        chg = c.get('prdy_ctrt', float('nan'))
+        chg_str = f"{chg:+.2f}%" if chg == chg else '  N/A'
+        print(f"{c.get('stck_bsop_date',''):<12}"
+              f"{int(c.get('stck_clpr', 0) or 0):>8,}"
+              f"{int(c.get('stck_hgpr', 0) or 0):>8,}"
+              f"{int(c.get('stck_lwpr', 0) or 0):>8,}"
+              f"{int(c.get('acml_vol',  0) or 0):>12,}"
+              f"{chg_str:>7}")
 
 
 if __name__ == "__main__":
