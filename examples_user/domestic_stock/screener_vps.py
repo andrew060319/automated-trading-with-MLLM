@@ -50,6 +50,8 @@ W_MA_ALIGN_BONUS  = 0.1              # 정배열(MA5>MA20>MA60) 시 기존 score
 # ── 수급 가점 ────────────────────────────────────────────────────
 W_SUPPLY          = 0.2              # 외국인/기관 수급 점수 가중치
 SUPPLY_DAYS       = 5                # 수급 집계 기간 (영업일)
+SUPPLY_ENABLE_AFTER = "15:40"        # 이 시각 이전엔 수급 조회 건너뜀 (장중 미제공)
+                                     # "" 로 두면 시간 무관 항상 조회 시도
 
 # ── 출력 ─────────────────────────────────────────────────────────
 TOP_N             = 20               # 최종 후보 수
@@ -268,7 +270,13 @@ def calc_macd(close: pd.Series):
 
 def fetch_supply_data(iscd: str, date_str: str) -> tuple:
     """종목별 최근 SUPPLY_DAYS 영업일 외국인·기관 순매수 수량 합계 반환.
-    실패 시 (0.0, 0.0) 반환하고 파이프라인은 계속 진행."""
+
+    Returns:
+        (frgn, inst, available)
+        available=True  : 정상 조회 (frgn/inst 유효)
+        available=False : 조회 실패·빈 응답 (frgn/inst 의미 없음 → 중립 처리)
+                          OPSQ2001(TIME LIMIT) 등 장중 미제공 케이스 포함
+    """
     try:
         df1, _ = investor_trade_by_stock_daily(
             fid_cond_mrkt_div_code="J",
@@ -279,7 +287,7 @@ def fetch_supply_data(iscd: str, date_str: str) -> tuple:
             max_depth=1,
         )
         if df1 is None or df1.empty:
-            return 0.0, 0.0
+            return 0.0, 0.0, False
         df1 = df1.copy()
         if 'stck_bsop_date' in df1.columns:
             df1 = df1.sort_values('stck_bsop_date', ascending=False)
@@ -288,10 +296,22 @@ def fetch_supply_data(iscd: str, date_str: str) -> tuple:
                              errors='coerce').fillna(0).sum()
         inst = pd.to_numeric(df1.get('orgn_ntby_qty', pd.Series([0], dtype=float)),
                              errors='coerce').fillna(0).sum()
-        return float(frgn), float(inst)
+        return float(frgn), float(inst), True
     except Exception as e:
         logger.warning("수급 조회 오류 (%s): %s", iscd, e)
-        return 0.0, 0.0
+        return 0.0, 0.0, False
+
+
+def _supply_lookup_allowed(now: datetime) -> bool:
+    """SUPPLY_ENABLE_AFTER 설정에 따라 현재 시각에 수급 조회를 할지 결정."""
+    if not SUPPLY_ENABLE_AFTER:
+        return True
+    try:
+        hh, mm = map(int, SUPPLY_ENABLE_AFTER.split(":"))
+    except ValueError:
+        logger.warning("SUPPLY_ENABLE_AFTER 형식 오류(%s) → 항상 조회", SUPPLY_ENABLE_AFTER)
+        return True
+    return (now.hour, now.minute) >= (hh, mm)
 
 
 def minmax(s: pd.Series) -> pd.Series:
@@ -401,21 +421,38 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
     )
 
     # ── 수급 데이터 수집 (Gate 통과 종목에만 적용) ───────────────
-    logger.info("수급 데이터 조회 중 (%d종목)...", len(df))
-    frgn_nets, inst_nets = [], []
-    for iscd in df['iscd']:
-        frgn, inst = fetch_supply_data(iscd, date_end)
-        frgn_nets.append(frgn)
-        inst_nets.append(inst)
-        time.sleep(API_DELAY)
+    frgn_nets, inst_nets, supply_avails = [], [], []
+    if not _supply_lookup_allowed(today):
+        logger.info("수급 조회 건너뜀 (현재 시각 < %s, 장중 미제공) → 전 종목 중립 처리",
+                    SUPPLY_ENABLE_AFTER)
+        frgn_nets    = [float('nan')] * len(df)
+        inst_nets    = [float('nan')] * len(df)
+        supply_avails = [False] * len(df)
+    else:
+        logger.info("수급 데이터 조회 중 (%d종목)...", len(df))
+        for iscd in df['iscd']:
+            frgn, inst, avail = fetch_supply_data(iscd, date_end)
+            if avail:
+                frgn_nets.append(frgn)
+                inst_nets.append(inst)
+            else:
+                frgn_nets.append(float('nan'))   # 데이터 없음 → NaN (매도로 오인 방지)
+                inst_nets.append(float('nan'))
+            supply_avails.append(avail)
+            time.sleep(API_DELAY)
 
-    df['foreign_net_5d'] = frgn_nets
-    df['inst_net_5d']    = inst_nets
+    df['foreign_net_5d']   = frgn_nets
+    df['inst_net_5d']      = inst_nets
+    df['supply_available'] = supply_avails
 
-    # 수급 점수: [-1, +1] 정규화 후 50:50 가중합 (순매도 종목은 음수 기여)
-    frgn_norm = 2 * minmax(df['foreign_net_5d']) - 1
-    inst_norm = 2 * minmax(df['inst_net_5d']) - 1
-    df['supply_score'] = 0.5 * frgn_norm + 0.5 * inst_norm
+    # 수급 점수: 가용 종목만 [-1,+1] 정규화 후 50:50 가중합 (순매도=음수 기여)
+    #            미가용(NaN) 종목은 0(중립)으로 고정해 매도로 잘못 패널티 주지 않음
+    df['supply_score'] = 0.0
+    avail_mask = df['supply_available'].astype(bool)
+    if avail_mask.any():
+        frgn_norm = 2 * minmax(df.loc[avail_mask, 'foreign_net_5d']) - 1
+        inst_norm = 2 * minmax(df.loc[avail_mask, 'inst_net_5d']) - 1
+        df.loc[avail_mask, 'supply_score'] = 0.5 * frgn_norm + 0.5 * inst_norm
 
     df['score'] = (
         W_CHANGE_RATE  * minmax(df['change_rate'].clip(lower=0)) +
@@ -508,9 +545,12 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
         mktcap_eok  = r.get('market_cap', 0) / 1e8
         rsi_str     = f"{r['rsi14']:.1f}" if pd.notna(r.get('rsi14')) else 'N/A'
         align_str   = 'O' if r.get('ma_aligned') else 'X'
-        frgn_arrow  = '▲' if r.get('foreign_net_5d', 0) > 0 else '▼'
-        inst_arrow  = '▲' if r.get('inst_net_5d',    0) > 0 else '▼'
-        supply_str  = f"외{frgn_arrow}기{inst_arrow}"
+        if not r.get('supply_available', False):
+            supply_str = '외-기-'   # 수급 데이터 없음 (중립)
+        else:
+            frgn_arrow = '▲' if r.get('foreign_net_5d', 0) > 0 else '▼'
+            inst_arrow = '▲' if r.get('inst_net_5d',    0) > 0 else '▼'
+            supply_str = f"외{frgn_arrow}기{inst_arrow}"
         print(row(
             _wrjust(str(i + 1),                          C['no']),
             _wrjust(r['iscd'],                           C['iscd']),
@@ -566,6 +606,7 @@ def main():
 
     # 출력
     print_result(result, ts)
+    return result
 
     # ── 일봉 데이터 검증 출력 (1위 종목) ────────────────────────
     sample = result.iloc[0]

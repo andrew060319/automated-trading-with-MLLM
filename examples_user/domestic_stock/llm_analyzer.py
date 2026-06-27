@@ -1,0 +1,415 @@
+"""
+LLM Analyzer — 스크리너 결과를 Claude API로 매수 관점 분석
+===========================================================
+사용 전 .env 파일(이 파일과 같은 디렉터리)에
+ANTHROPIC_API_KEY=<your-key> 를 설정하세요.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime
+
+import anthropic
+import pandas as pd
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent / ".env")  # 이 파일 옆 .env 고정 로드
+
+logger = logging.getLogger(__name__)
+
+# ── 설정 ─────────────────────────────────────────────────────────────
+MODEL      = "claude-sonnet-4-6"
+MAX_TOKENS = 16384
+
+# ── 시스템 프롬프트 ───────────────────────────────────────────────────
+SYSTEM_PROMPT = """\
+당신은 한국 주식 단기 트레이딩 전문가입니다.
+스크리너에서 선별된 종목들의 데이터를 보고 매수 관점에서 분석합니다.
+
+판단 기준:
+- 차트 흐름: 추세 방향, 장대양봉(+5% 이상·거래량 2배 이상) 발생 및 이후 눌림 패턴
+- 기술적 지표: ATR 변동성, RSI(과매수 70↑/과매도 30↓), MACD 골든크로스, 이동평균 정렬 상태
+- 수급: 외국인·기관 5일 순매수 방향 (양수=매집, 음수=매도)
+- 뉴스 재료: 최근 뉴스가 실질적 모멘텀인지 단순 소음인지
+
+반드시 아래 JSON 배열만 출력하세요 (코드블록·설명 텍스트 없이 순수 JSON):
+[
+  {
+    "code": "종목코드",
+    "name": "종목명",
+    "direction": "long | neutral | avoid",
+    "score": 0-100 정수,
+    "momentum_strength": "strong | moderate | weak",
+    "confidence": "high | medium | low",
+    "reason": "한 문장 근거",
+    "news_catalyst": "yes | no",
+    "theme": "주도테마명 또는 none",
+    "risk_flag": "추격위험 | 악재 | 거래량부족 | none"
+  }
+]"""
+
+
+# ── 헬퍼 ─────────────────────────────────────────────────────────────
+
+def format_price_flow(candles: list[dict]) -> str:
+    """
+    일봉 리스트(과거→최신)를 가격 흐름 표로 변환.
+    최근 10거래일만 표시하며, 거래량은 전체 캔들 평균 대비 배수로 나타낸다.
+    등락율 +5% 이상이고 거래량 2배 이상이면 '← 장대양봉' 표시.
+    """
+    if not candles:
+        return "  (일봉 데이터 없음)"
+
+    vols    = [float(c.get("acml_vol", 0) or 0) for c in candles]
+    vol_avg = sum(vols) / len(vols) if vols else 1.0
+
+    tail  = candles[-10:]   # 가장 최근 10거래일
+    lines = ["  날짜           종가        등락율    거래량(배수)"]
+    lines.append("  " + "─" * 50)
+
+    for c in tail:
+        date      = str(c.get("stck_bsop_date", ""))
+        close     = float(c.get("stck_clpr",    0) or 0)
+        chg       = float(c.get("prdy_ctrt",    0) or 0)
+        vol       = float(c.get("acml_vol",     0) or 0)
+        vol_ratio = vol / vol_avg if vol_avg > 0 else 0.0
+
+        flag = " ← 장대양봉" if (chg >= 5.0 and vol_ratio >= 2.0) else ""
+        lines.append(
+            f"  {date}   {int(close):>9,}원   {chg:+6.2f}%   {vol_ratio:4.1f}배{flag}"
+        )
+
+    return "\n".join(lines)
+
+
+def detect_chart_pattern(candles: list[dict]) -> str:
+    """
+    일봉 리스트(과거→최신)에서 주요 차트 패턴을 감지해 문자열로 반환.
+    - 기간 고점 대비 현재가 위치
+    - 장대양봉 이후 눌림 재상승 패턴
+    - 최근 5일 추세 방향
+    """
+    if not candles:
+        return "  (데이터 없음)"
+
+    closes = [float(c.get("stck_clpr", 0) or 0) for c in candles]
+    highs  = [float(c.get("stck_hgpr", 0) or 0) for c in candles]
+    vols   = [float(c.get("acml_vol",  0) or 0) for c in candles]
+
+    period_high = max(highs) if highs else 0
+    current     = closes[-1] if closes else 0
+    vol_avg     = sum(vols) / len(vols) if vols else 1.0
+
+    # 현재가 vs 기간 고점
+    if period_high > 0:
+        gap = (current - period_high) / period_high * 100
+        if gap >= -3:
+            pos = f"기간 고점 근처 ({gap:+.1f}%)"
+        elif gap >= -10:
+            pos = f"기간 고점 대비 눌림 ({gap:+.1f}%)"
+        else:
+            pos = f"기간 고점 대비 큰 폭 하락 ({gap:+.1f}%)"
+    else:
+        pos = "고가 정보 없음"
+
+    # 장대양봉 이후 눌림·재상승 감지 (가장 최근 한 건)
+    pattern = ""
+    for i, c in enumerate(candles):
+        chg = float(c.get("prdy_ctrt", 0) or 0)
+        vol = float(c.get("acml_vol",  0) or 0)
+        if chg >= 5.0 and vol >= vol_avg * 2.0:
+            date_str = str(c.get("stck_bsop_date", ""))
+            tail     = candles[i + 1:]
+            if not tail:
+                pattern = f"마지막 캔들이 장대양봉 ({date_str}), 이후 캔들 없음"
+            else:
+                gbody_close = float(c.get("stck_clpr", 0) or 0)
+                after_lows  = [float(t.get("stck_lwpr", 0) or 0) for t in tail]
+                after_close = float(tail[-1].get("stck_clpr", 0) or 0)
+                pullback    = any(l < gbody_close * 0.97 for l in after_lows)
+                recovery    = after_close >= gbody_close * 0.97
+
+                if pullback and recovery:
+                    pattern = f"장대양봉({date_str}) 후 눌림 재상승 패턴"
+                elif not pullback:
+                    pattern = f"장대양봉({date_str}) 후 가격 유지 (눌림 없음)"
+                else:
+                    pattern = f"장대양봉({date_str}) 후 하락 중 (미회복)"
+            break
+
+    # 최근 5일 방향
+    recent = closes[-5:] if len(closes) >= 5 else closes
+    if len(recent) >= 2 and recent[0] > 0:
+        pct = (recent[-1] - recent[0]) / recent[0] * 100
+        if pct > 3:
+            trend = f"최근 5일 상승 ({pct:+.1f}%)"
+        elif pct < -3:
+            trend = f"최근 5일 하락 ({pct:+.1f}%)"
+        else:
+            trend = f"최근 5일 횡보 ({pct:+.1f}%)"
+    else:
+        trend = "추세 판단 불가"
+
+    parts = [f"  · 가격 위치: {pos}", f"  · 추세:     {trend}"]
+    if pattern:
+        parts.append(f"  · 패턴:     {pattern}")
+    return "\n".join(parts)
+
+
+def build_analysis_input(df: pd.DataFrame) -> str:
+    """
+    스크리너 결과 DataFrame을 LLM에 전달할 멀티-블록 텍스트로 변환.
+    각 종목의 기술 지표·수급·차트 흐름·뉴스를 한 블록으로 정리한다.
+    """
+    sep    = "─" * 60
+    blocks: list[str] = []
+
+    for rank, (_, r) in enumerate(df.iterrows(), start=1):
+        iscd = r.get("iscd",  "")
+        name = r.get("name",  "")
+        candles: list[dict] = r.get("daily_candles", []) or []
+        news:    list[dict] = r.get("news",          []) or []
+
+        def _f(key, default=0.0) -> float:
+            try:
+                return float(r.get(key, default) or default)
+            except (TypeError, ValueError):
+                return default
+
+        def _i(key, default=0) -> int:
+            try:
+                return int(float(r.get(key, default) or default))
+            except (TypeError, ValueError):
+                return default
+
+        macd_cross_val = r.get("macd_cross", 0)
+        if macd_cross_val is True or macd_cross_val == 1:
+            cross_str = "골든크로스"
+        elif macd_cross_val is False or macd_cross_val == -1:
+            cross_str = "데드크로스"
+        else:
+            cross_str = "없음"
+
+        # 수급 블록: 데이터 가용 여부에 따라 명확히 구분
+        if r.get("supply_available", False):
+            supply_block = (
+                f"  외국인 순매수: {_i('foreign_net_5d'):,}주"
+                f"  {'▲매수우위' if _f('foreign_net_5d') > 0 else '▼매도우위'}\n"
+                f"  기관   순매수: {_i('inst_net_5d'):,}주"
+                f"  {'▲매수우위' if _f('inst_net_5d') > 0 else '▼매도우위'}\n"
+                f"  수급스코어  : {_f('supply_score'):.3f}"
+            )
+        else:
+            supply_block = (
+                "  외국인 순매수: 데이터 없음\n"
+                "  기관   순매수: 데이터 없음\n"
+                "  수급스코어  : 0.000 (중립, 데이터 미수집)"
+            )
+
+        block = (
+            f"[{rank:>2}위] {name} ({iscd})  종합스코어: {_f('score'):.3f}\n"
+            f"  현재가   : {_i('price'):,}원  등락율: {_f('change_rate'):+.2f}%\n"
+            f"  거래대금 : {_f('trade_amount')/1e8:.1f}억  시가총액: {_f('market_cap')/1e8:.0f}억\n"
+            "\n"
+            "[기술 지표]\n"
+            f"  ATR       : {_f('atr'):.2f}\n"
+            f"  거래량서지: {_f('volume_surge'):.2f}\n"
+            f"  RSI14     : {_f('rsi14'):.1f}\n"
+            f"  MACD      : {_f('macd'):.3f}  시그널: {_f('macd_signal'):.3f}"
+            f"  히스토그램: {_f('macd_hist'):.3f}  크로스: {cross_str}\n"
+            f"  이동평균  : MA5={_i('ma5'):,}  MA20={_i('ma20'):,}"
+            f"  MA60={_i('ma60'):,}  정배열={'예' if r.get('ma_aligned', False) else '아니오'}\n"
+            f"  MA20대비  : {r.get('price_vs_ma20', 'unknown')}\n"
+            "\n"
+            "[수급 (5일)]\n"
+            + supply_block
+        )
+
+        block += f"\n\n[차트 흐름 (최근 {min(len(candles), 10)}거래일)]\n"
+        block += format_price_flow(candles)
+        block += "\n\n[차트 패턴]\n"
+        block += detect_chart_pattern(candles)
+
+        if news:
+            block += f"\n\n[최근 뉴스 ({len(news)}건)]"
+            for n in news[:5]:
+                block += (
+                    f"\n  · [{n.get('date', '')[:10]}] "
+                    f"{n.get('title', '')}  ({n.get('source', '')})"
+                )
+        else:
+            block += "\n\n[최근 뉴스] 수집된 뉴스 없음"
+
+        blocks.append(block)
+
+    return f"\n{sep}\n".join(blocks) + "\n"
+
+
+def save_decision_log(decisions: list[dict], screener_df: pd.DataFrame) -> str:
+    """
+    LLM 판단 결과를 JSONL 로그로 저장. 적중률 측정 토대용.
+
+    Args:
+        decisions:   analyze_candidates() 반환값 (종목별 LLM 판단 list)
+        screener_df: 스크리너 DataFrame (가격·지표 스냅샷 참조)
+
+    Returns:
+        저장된 파일 경로 (str)
+    """
+    now      = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    time_str = now.strftime("%H%M%S")
+    ts_iso   = now.isoformat(timespec="seconds")
+
+    log_dir = Path(__file__).parent / "logs" / "decisions"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{date_str}.jsonl"
+
+    # screener_df를 code(=iscd) → row dict 로 인덱싱
+    screener_map: dict[str, dict] = {}
+    for _, row in screener_df.iterrows():
+        iscd = str(row.get("iscd", ""))
+        if iscd:
+            screener_map[iscd] = row.to_dict()
+
+    lines_written = 0
+    with log_path.open("a", encoding="utf-8") as f:
+        for d in decisions:
+            code = str(d.get("code", ""))
+            snap = screener_map.get(code, {})
+
+            price = snap.get("price")
+            if not price or float(price) == 0:
+                logger.warning("price_at_decision 없음 — 그래도 저장 (%s)", code)
+
+            record = {
+                "decision_id": f"{date_str}_{code}_{time_str}",
+                "timestamp":   ts_iso,
+                "date":        date_str,
+                # 종목 기본
+                "code":  code,
+                "name":  d.get("name", snap.get("name", "")),
+                # 가격 (수익률 측정 기준)
+                "price_at_decision": float(price) if price else None,
+                # LLM 판단
+                "direction":         d.get("direction"),
+                "score":             d.get("score"),
+                "momentum_strength": d.get("momentum_strength"),
+                "confidence":        d.get("confidence"),
+                "reason":            d.get("reason"),
+                "news_catalyst":     d.get("news_catalyst"),
+                "theme":             d.get("theme"),
+                "risk_flag":         d.get("risk_flag"),
+                # 스크리너 지표 스냅샷
+                "rsi":            float(snap["rsi14"])         if snap.get("rsi14")         is not None else None,
+                "ma_aligned":     bool(snap["ma_aligned"])     if snap.get("ma_aligned")    is not None else None,
+                "volume_surge":   float(snap["volume_surge"])  if snap.get("volume_surge")  is not None else None,
+                "screener_score": float(snap["score"])         if snap.get("score")          is not None else None,
+            }
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            lines_written += 1
+
+    logger.info("판단 로그 저장: %s (%d줄)", log_path, lines_written)
+    return str(log_path)
+
+
+def _parse_json_response(text: str) -> list[dict]:
+    """응답 텍스트에서 JSON 배열 추출 (코드 펜스 및 앞뒤 텍스트 제거)."""
+    # 코드 펜스 제거
+    text = re.sub(r"```(?:json)?\s*", "", text)
+    text = re.sub(r"```\s*", "", text)
+
+    # 첫 '[' 부터 마지막 ']' 까지 (greedy) 추출
+    start = text.find("[")
+    end   = text.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError(f"응답에서 JSON 배열을 찾을 수 없음: {text[:300]!r}")
+    return json.loads(text[start:end + 1])
+
+
+def analyze_candidates(df: pd.DataFrame) -> list[dict]:
+    """
+    스크리너 결과 DataFrame을 Claude API로 분석해 종목별 매매 판단을 반환한다.
+
+    Args:
+        df: screener_vps.py의 score_candidates() + collect_news() 결과
+
+    Returns:
+        종목별 분석 dict 리스트.
+        각 항목: {"iscd", "name", "verdict", "reason", "risk", "entry_comment"}
+        verdict 값: "매수고려" | "관망" | "제외"
+    """
+    if df.empty:
+        logger.warning("분석할 종목이 없음")
+        return []
+
+    user_content = "다음 스크리너 통과 종목들을 분석해주세요:\n\n" + build_analysis_input(df)
+    logger.info("LLM 분석 시작 (종목 수: %d, 모델: %s)", len(df), MODEL)
+
+    client = anthropic.Anthropic()  # ANTHROPIC_API_KEY 환경변수 자동 참조
+
+    try:
+        with client.messages.stream(
+            model=MODEL,
+            max_tokens=MAX_TOKENS,
+            thinking={"type": "adaptive"},
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_content}],
+        ) as stream:
+            final = stream.get_final_message()
+
+        if final.stop_reason == "max_tokens":
+            logger.warning(
+                "응답이 max_tokens(%d)에서 잘렸습니다. MAX_TOKENS를 늘리세요.",
+                MAX_TOKENS,
+            )
+
+        raw = next((b.text for b in final.content if b.type == "text"), "")
+        if not raw:
+            logger.error("LLM이 텍스트 블록을 반환하지 않음")
+            return []
+
+        results = _parse_json_response(raw)
+        logger.info("LLM 분석 완료: %d건", len(results))
+        save_decision_log(results, df)
+        return results
+
+    except anthropic.APIError as e:
+        logger.error("Anthropic API 오류: %s", e)
+        raise
+    except (ValueError, json.JSONDecodeError) as e:
+        logger.error("응답 파싱 실패: %s", e)
+        return []
+
+
+# ── 실행: 스크리너 → LLM 분석 ─────────────────────────────────────────
+if __name__ == "__main__":
+    import os
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s - %(message)s")
+
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        print("⚠  ANTHROPIC_API_KEY 미설정")
+        print("   examples_user/domestic_stock/.env 에 다음 줄 추가 후 재실행:")
+        print("   ANTHROPIC_API_KEY=your-key-here")
+        raise SystemExit(1)
+
+    print("스크리너 실행 중 (실제 KIS API)...")
+    from screener_vps import main as run_screener
+    _real_df = run_screener()
+
+    if _real_df is None or _real_df.empty:
+        print("스크리너 결과 없음 — 종료")
+        raise SystemExit(0)
+
+    print(f"\nLLM 분석 시작 ({len(_real_df)}종목)...")
+    _results = analyze_candidates(_real_df)
+    print(f"\n분석 결과 ({len(_results)}건) — raw dict\n")
+    for _r in _results:
+        print(_r)
+        print()
