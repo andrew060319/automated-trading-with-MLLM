@@ -1,0 +1,38 @@
+{
+  "computed_at": "2026-07-05T19:15:28",
+  "total_outcomes": 2,
+  "llm": {
+    "d1": {
+      "avg_excess_return": null,
+      "win_rate": null,
+      "n": 0
+    },
+    "d3": {
+      "avg_excess_return": null,
+      "win_rate": null,
+      "n": 0
+    },
+    "d5": {
+      "avg_excess_return": null,
+      "win_rate": null,
+      "n": 0
+    }
+  },
+  "baseline": {
+    "d1": {
+      "avg_excess_return": -0.005,
+      "win_rate": 1.0,
+      "n": 1
+    },
+    "d3": {
+      "avg_excess_return": -0.0005,
+      "win_rate": 1.0,
+      "n": 1
+    },
+    "d5": {
+      "avg_excess_return": null,
+      "win_rate": null,
+      "n": 0
+    }
+  }
+}

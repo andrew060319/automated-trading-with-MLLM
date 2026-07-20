@@ -1,10 +1,15 @@
 """
 KIS 국내주식 스크리너 - 모의투자(VPS)
 ======================================
+스크리너는 알파 발굴기가 아니라 LLM이 볼 후보를 넓게 담는 "리콜 장치".
+점수 튜닝보다 게이트(자격요건)로 부적격 종목을 거르고, 점수는 단순·강건하게 둔다.
+
 Stage 1: 거래대금 상위 + 거래량 급증 종목 수집 → 중복 제거
-Gate  1: 거래대금 / 시가총액 하한선 필터, 관리·정지 종목 제외
-Stage 2: 일봉 60일 기반 ATR(14) / MA5·20·60 / RSI(14) / MACD(12/26/9) 계산
-         → 3지표 가중합 + 이평선 정배열 보너스 점수화
+Gate  1: 거래대금 / 시가총액 하한선, 관리·정지·ETF 제외
+Gate  2: ATR 게이트 — atr_pct 4~10% 종목만 (변동성=리스크 지표, 게이트로만 사용)
+Stage 2: 점수 = 거래량급증·5일수익률·20일고점근접 (각 1/3, percentile rank)
+                + 이평선 정배열 보너스 + 수급 가점
+         (RSI/MACD/일봉 보관은 점수 아닌 LLM 입력용으로 계산)
 Output : 상위 TOP_N 종목 출력
 """
 
@@ -31,14 +36,28 @@ from news_collector import get_stock_news
 #  파라미터 상수 (여기서만 바꾸면 됩니다)
 # ═══════════════════════════════════════════════════════════════════
 
-# ── 1단 게이트 필터 ──────────────────────────────────────────────
+# ── 1단 게이트 필터 (자격요건) ───────────────────────────────────
+#   스크리너 = 알파 발굴기가 아니라 LLM이 볼 후보를 넓게 담는 "리콜 장치".
+#   점수 튜닝보다 게이트(자격요건)로 부적격 종목을 걸러내는 데 집중한다.
 MIN_TRADE_AMOUNT  = 100_0000_0000    # 거래대금 하한선 (원): 100억
 MIN_MARKET_CAP    = 1000_0000_0000   # 시가총액 하한선 (원): 1000억
 
-# ── 2단 랭킹 가중치 (합계 = 1.0) ────────────────────────────────
-W_CHANGE_RATE     = 0.30             # 등락률 가중치
-W_ATR             = 0.40             # ATR(변동성) 가중치
-W_VOLUME_SURGE    = 0.30             # 거래량 급증률 가중치
+# ── ATR(변동성) 게이트 ───────────────────────────────────────────
+#   변동성은 수익 팩터가 아니라 리스크 지표 → 점수에서 제거하고 게이트로만 사용.
+#   하한: 너무 안 움직여 단기 트레이딩에 부적합한 종목 제외.
+#   상한: 극단 변동성 잡주 제외 → 손절/트레일링이 정상 작동하는 범위만 통과시킨다.
+ATR_GATE_MIN      = 0.04             # atr_pct(=ATR/현재가) 하한 (4%)
+ATR_GATE_MAX      = 0.10             # atr_pct 상한 (10%)
+
+# ── 2단 랭킹 팩터 (정렬용 — 각 1/3 균등, percentile rank 정규화) ──
+#   점수는 최종 후보의 "정렬 순서"용일 뿐이라 단순·강건하게 둔다(정밀 튜닝 불필요).
+#   등락률(당일)·ATR(변동성)은 제거. 5일 수익률로 "오늘만 튄 종목 vs 며칠째 오르는
+#   종목"을 구분하고, 고점 근접도로 가격 위치(돌파/눌림)를 반영해 중복(당일 급등) 완화.
+W_VOLUME_SURGE    = 1/3              # 거래량 급증률 (관심 유입)
+W_RETURN_5D       = 1/3              # 5일 수익률 (단기 추세)
+W_HIGH_PROXIMITY  = 1/3              # 20일 고점 근접도 (가격 위치)
+RETURN_DAYS       = 5                # 단기 수익률 기간 (영업일)
+HIGH_PROX_DAYS    = 20               # 고점 근접도 기준 기간 (영업일)
 
 # ── 기술 지표 ────────────────────────────────────────────────────
 ATR_PERIOD        = 14               # ATR 계산 기간 (영업일)
@@ -60,7 +79,7 @@ TOP_N             = 20               # 최종 후보 수
 CANDLE_STORE_DAYS = 15               # LLM 전달용 일봉 보관 일수 (영업일)
 
 # ── 뉴스 수집 ────────────────────────────────────────────────────
-NEWS_MAX_ITEMS    = 8                # 종목당 최대 뉴스 건수
+NEWS_MAX_ITEMS    = 5                # 종목당 최대 뉴스 건수 (llm_analyzer.NEWS_MAX_ITEMS와 동일하게 유지)
 NEWS_DAYS         = 3                # 최근 N일 이내 기사만 수집
 
 # ── API 딜레이 (모의투자 호출 제한 대응) ─────────────────────────
@@ -79,12 +98,28 @@ logging.basicConfig(level=logging.INFO, format='%(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 
+def _is_empty_result(result) -> bool:
+    """API 반환값의 비어있음 여부 판정.
+
+    DataFrame 단일 반환(예: inquire_price)과 튜플 반환(예:
+    inquire_daily_itemchartprice의 (output1, output2))을 모두 다룬다.
+    튜플이면 실제 데이터가 담긴 두 번째 요소(output2)의 empty 여부로 판단
+    — 호출부들이 `_, df_c = result` 형태로 그 요소를 쓰는 것과 동일한 관례.
+    """
+    if result is None:
+        return True
+    if isinstance(result, tuple):
+        target = result[1] if len(result) > 1 else (result[0] if result else None)
+        return target is None or (hasattr(target, 'empty') and target.empty)
+    return hasattr(result, 'empty') and result.empty
+
+
 def _with_retry(fn, *args, **kwargs):
     """EGW00201(초당 거래건수 초과) 발생 시 재시도"""
     for attempt in range(API_RETRY):
         result = fn(*args, **kwargs)
-        # 빈 DataFrame이면 rate limit일 수 있으므로 재시도
-        if result is None or (hasattr(result, 'empty') and result.empty):
+        # 빈 응답이면 rate limit일 수 있으므로 재시도
+        if _is_empty_result(result):
             if attempt < API_RETRY - 1:
                 logger.debug("재시도 %d/%d...", attempt + 1, API_RETRY)
                 time.sleep(API_RETRY_WAIT)
@@ -221,6 +256,35 @@ def calc_volume_surge(df_candle: pd.DataFrame) -> float:
     return float(today_vol / avg_vol) if avg_vol > 0 else float('nan')
 
 
+def calc_return_nd(close: pd.Series, days: int) -> float:
+    """최근 days 영업일 종가 수익률. (오늘 / days일 전 - 1)
+
+    '오늘만 튄 종목'과 '며칠째 오르는 종목'을 구분하기 위한 단기 추세 팩터.
+    """
+    if len(close) < days + 1:
+        return float('nan')
+    c_now, c_prev = close.iloc[-1], close.iloc[-1 - days]
+    if pd.notna(c_now) and pd.notna(c_prev) and c_prev > 0:
+        return float(c_now / c_prev - 1)
+    return float('nan')
+
+
+def calc_high_proximity(df_candle: pd.DataFrame, days: int) -> float:
+    """최근 days 영업일 고점 대비 현재가 근접도 (현재가 / 기간고점).
+
+    1.0 근처 = 기간 고점 돌파권(가격 위치 상단), 낮을수록 고점 대비 눌림/하락.
+    가격 위치를 반영해 '당일 급등' 신호와의 중복을 완화한다.
+    """
+    df = df_candle.copy().sort_values('stck_bsop_date').reset_index(drop=True)
+    highs = pd.to_numeric(df['stck_hgpr'], errors='coerce').tail(days)
+    close = pd.to_numeric(df['stck_clpr'], errors='coerce')
+    period_high = highs.max()
+    cur = close.iloc[-1]
+    if pd.notna(period_high) and period_high > 0 and pd.notna(cur):
+        return float(cur / period_high)
+    return float('nan')
+
+
 def calc_ma(close: pd.Series, period: int) -> float:
     """종가 시리즈에서 단순이동평균(SMA) 마지막 값 반환"""
     ma = close.rolling(period).mean()
@@ -288,14 +352,17 @@ def fetch_supply_data(iscd: str, date_str: str) -> tuple:
         )
         if df1 is None or df1.empty:
             return 0.0, 0.0, False
+        # 필수 수급 컬럼 없으면 비거래일/잘못된 응답 → 중립 처리
+        if 'frgn_ntby_qty' not in df1.columns or 'orgn_ntby_qty' not in df1.columns:
+            logger.warning("수급 컬럼 없음 (%s) — 비거래일 응답으로 추정, 중립 처리 (컬럼: %s)",
+                           iscd, list(df1.columns))
+            return 0.0, 0.0, False
         df1 = df1.copy()
         if 'stck_bsop_date' in df1.columns:
             df1 = df1.sort_values('stck_bsop_date', ascending=False)
         df1 = df1.head(SUPPLY_DAYS)
-        frgn = pd.to_numeric(df1.get('frgn_ntby_qty', pd.Series([0], dtype=float)),
-                             errors='coerce').fillna(0).sum()
-        inst = pd.to_numeric(df1.get('orgn_ntby_qty', pd.Series([0], dtype=float)),
-                             errors='coerce').fillna(0).sum()
+        frgn = pd.to_numeric(df1['frgn_ntby_qty'], errors='coerce').fillna(0).sum()
+        inst = pd.to_numeric(df1['orgn_ntby_qty'],  errors='coerce').fillna(0).sum()
         return float(frgn), float(inst), True
     except Exception as e:
         logger.warning("수급 조회 오류 (%s): %s", iscd, e)
@@ -303,7 +370,12 @@ def fetch_supply_data(iscd: str, date_str: str) -> tuple:
 
 
 def _supply_lookup_allowed(now: datetime) -> bool:
-    """SUPPLY_ENABLE_AFTER 설정에 따라 현재 시각에 수급 조회를 할지 결정."""
+    """SUPPLY_ENABLE_AFTER 설정에 따라 현재 시각에 수급 조회를 할지 결정.
+
+    주말(토·일)은 수급 API가 가격 데이터만 반환하고 수급 컬럼이 없으므로 항상 건너뜀.
+    """
+    if now.weekday() >= 5:   # 5=토요일, 6=일요일
+        return False
     if not SUPPLY_ENABLE_AFTER:
         return True
     try:
@@ -322,6 +394,12 @@ def minmax(s: pd.Series) -> pd.Series:
     return (s - lo) / (hi - lo)
 
 
+def pctrank(s: pd.Series) -> pd.Series:
+    """Percentile rank 정규화 (0~1). 순위 기반이라 극단값(상한가 등)에 강건 —
+    min-max처럼 한 종목이 전체 분포를 압축시키지 않는다."""
+    return s.rank(pct=True)
+
+
 def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
     """일봉 지표 계산 후 가중합 + 이평선 정배열 보너스 점수화"""
     today    = datetime.today()
@@ -329,6 +407,7 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
     date_st  = (today - timedelta(days=CANDLE_LOOKBACK)).strftime("%Y%m%d")
 
     atrs, vsurges = [], []
+    returns_5d, high_proxs = [], []
     ma5s, ma20s, ma60s = [], [], []
     rsi14s = []
     macds, macd_signals, macd_hists, macd_crosses = [], [], [], []
@@ -336,6 +415,7 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
 
     def _append_nan():
         atrs.append(float('nan'));    vsurges.append(float('nan'))
+        returns_5d.append(float('nan')); high_proxs.append(float('nan'))
         ma5s.append(float('nan'));    ma20s.append(float('nan'));   ma60s.append(float('nan'))
         rsi14s.append(float('nan'))
         macds.append(float('nan'));   macd_signals.append(float('nan'))
@@ -364,6 +444,8 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
 
             atrs.append(calc_atr(df_c))
             vsurges.append(calc_volume_surge(df_c))
+            returns_5d.append(calc_return_nd(close, RETURN_DAYS))
+            high_proxs.append(calc_high_proximity(df_c, HIGH_PROX_DAYS))
             ma5s.append(calc_ma(close, 5))
             ma20s.append(calc_ma(close, 20))
             ma60s.append(calc_ma(close, 60))
@@ -391,6 +473,8 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df['atr']           = atrs
     df['volume_surge']  = vsurges
+    df['return_5d']     = returns_5d
+    df['high_proximity'] = high_proxs
     df['ma5']           = ma5s
     df['ma20']          = ma20s
     df['ma60']          = ma60s
@@ -402,7 +486,20 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
     # dropna 전에 추가해야 행 제거 시 함께 정렬됨
     df['daily_candles'] = candles_store
 
-    df = df.dropna(subset=['atr', 'volume_surge']).reset_index(drop=True)
+    df = df.dropna(subset=['atr', 'volume_surge', 'return_5d', 'high_proximity']).reset_index(drop=True)
+
+    if df.empty:
+        return df
+
+    # ── ATR 게이트: atr_pct 가 [ATR_GATE_MIN, ATR_GATE_MAX] 범위인 종목만 통과 ──
+    #   변동성은 알파가 아니라 리스크 지표. 극단 변동성(상한 초과)·저변동(하한 미만)을
+    #   걸러 손절/트레일링이 정상 작동하는 종목만 LLM 후보로 넘긴다.
+    df['atr_pct'] = df['atr'] / df['price']
+    before = len(df)
+    df = df[(df['atr_pct'] >= ATR_GATE_MIN) &
+            (df['atr_pct'] <= ATR_GATE_MAX)].reset_index(drop=True)
+    logger.info("ATR 게이트: %d → %d종목 (atr_pct %.0f~%.0f%%)",
+                before, len(df), ATR_GATE_MIN * 100, ATR_GATE_MAX * 100)
 
     if df.empty:
         return df
@@ -454,12 +551,15 @@ def score_candidates(df: pd.DataFrame) -> pd.DataFrame:
         inst_norm = 2 * minmax(df.loc[avail_mask, 'inst_net_5d']) - 1
         df.loc[avail_mask, 'supply_score'] = 0.5 * frgn_norm + 0.5 * inst_norm
 
+    # ── 점수: 3개 팩터 percentile rank 균등 가중 + 정배열 보너스 + 수급 가점 ──
+    #   ATR·당일등락률은 점수에서 제외(전자는 게이트로, 후자는 5일수익률로 대체).
+    #   percentile rank라 상한가 등 극단값이 있어도 다른 종목 점수가 압축되지 않는다.
     df['score'] = (
-        W_CHANGE_RATE  * minmax(df['change_rate'].clip(lower=0)) +
-        W_ATR          * minmax(df['atr']) +
-        W_VOLUME_SURGE * minmax(df['volume_surge']) +
+        W_VOLUME_SURGE   * pctrank(df['volume_surge']) +
+        W_RETURN_5D      * pctrank(df['return_5d']) +
+        W_HIGH_PROXIMITY * pctrank(df['high_proximity']) +
         df['ma_aligned'].astype(float) * W_MA_ALIGN_BONUS +
-        W_SUPPLY       * df['supply_score']
+        W_SUPPLY         * df['supply_score']
     )
     return df.sort_values('score', ascending=False).head(TOP_N).reset_index(drop=True)
 
@@ -511,8 +611,8 @@ def _wrjust(s: str, w: int) -> str:
 
 def print_result(df: pd.DataFrame, ts: datetime) -> None:
     # 컬럼 표시 너비 (터미널 기준, 한글 2칸)
-    C = dict(no=3, iscd=8, name=20, price=10, chg=8,
-             tamt=12, mktcap=10, atr=9, vsurge=8, rsi=6, align=6, supply=6, score=6)
+    C = dict(no=3, iscd=8, name=18, price=10, chg=7, tamt=10,
+             atrp=6, ret5=7, hiprox=6, vsurge=7, rsi=5, align=5, supply=6, score=7)
     SEP = '  '
     W   = sum(C.values()) + (len(C) - 1) * len(SEP)
 
@@ -522,8 +622,9 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
     print(f"\n{'='*W}")
     print(f"  KIS 국내주식 스크리너  |  기준시각: {ts.strftime('%Y-%m-%d %H:%M')}")
     print(f"  거래대금 ≥ {MIN_TRADE_AMOUNT/1e8:.0f}억  |  시총 ≥ {MIN_MARKET_CAP/1e8:.0f}억  |  상위 {TOP_N}종목")
-    print(f"  가중치: 등락률 {W_CHANGE_RATE:.0%} / ATR {W_ATR:.0%} / 거래량급증 {W_VOLUME_SURGE:.0%}  "
-          f"|  정배열 보너스 +{W_MA_ALIGN_BONUS}  |  수급 가점 ×{W_SUPPLY} ({SUPPLY_DAYS}일)")
+    print(f"  ATR 게이트 {ATR_GATE_MIN:.0%}~{ATR_GATE_MAX:.0%}  |  "
+          f"점수 팩터(각 1/3, percentile rank): 거래량급증 · 5일수익률 · 20일고점근접")
+    print(f"  정배열 보너스 +{W_MA_ALIGN_BONUS}  |  수급 가점 ×{W_SUPPLY} ({SUPPLY_DAYS}일)")
     print(f"{'='*W}")
     print(row(
         _wrjust('#',            C['no']),
@@ -532,9 +633,10 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
         _wrjust('현재가',       C['price']),
         _wrjust('등락률',       C['chg']),
         _wrjust('거래대금(억)', C['tamt']),
-        _wrjust('시총(억)',     C['mktcap']),
-        _wrjust('ATR',          C['atr']),
-        _wrjust('급증배율',     C['vsurge']),
+        _wrjust('ATR%',         C['atrp']),
+        _wrjust('5일%',         C['ret5']),
+        _wrjust('고점%',        C['hiprox']),
+        _wrjust('급증',         C['vsurge']),
         _wrjust('RSI',          C['rsi']),
         _wrjust('정배열',       C['align']),
         _wrjust('수급',         C['supply']),
@@ -542,7 +644,6 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
     ))
     print('-' * W)
     for i, r in df.iterrows():
-        mktcap_eok  = r.get('market_cap', 0) / 1e8
         rsi_str     = f"{r['rsi14']:.1f}" if pd.notna(r.get('rsi14')) else 'N/A'
         align_str   = 'O' if r.get('ma_aligned') else 'X'
         if not r.get('supply_available', False):
@@ -558,13 +659,14 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
             _wrjust(f"{int(r['price']):,}",              C['price']),
             _wrjust(f"{float(r['change_rate']):+.2f}%",  C['chg']),
             _wrjust(f"{r['trade_amount'] / 1e8:.1f}",    C['tamt']),
-            _wrjust(f"{mktcap_eok:.0f}",                 C['mktcap']),
-            _wrjust(f"{r['atr']:.1f}",                   C['atr']),
-            _wrjust(f"{r['volume_surge']:.2f}x",         C['vsurge']),
+            _wrjust(f"{r['atr_pct'] * 100:.1f}",         C['atrp']),
+            _wrjust(f"{r['return_5d'] * 100:+.1f}",      C['ret5']),
+            _wrjust(f"{r['high_proximity'] * 100:.0f}",  C['hiprox']),
+            _wrjust(f"{r['volume_surge']:.1f}x",         C['vsurge']),
             _wrjust(rsi_str,                             C['rsi']),
             _wrjust(align_str,                           C['align']),
             _wrjust(supply_str,                          C['supply']),
-            _wrjust(f"{r['score']:.4f}",                 C['score']),
+            _wrjust(f"{r['score']:.3f}",                 C['score']),
         ))
     print('=' * W)
     print()

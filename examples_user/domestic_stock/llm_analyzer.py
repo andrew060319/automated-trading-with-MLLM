@@ -23,15 +23,26 @@ load_dotenv(Path(__file__).parent / ".env")  # 이 파일 옆 .env 고정 로드
 logger = logging.getLogger(__name__)
 
 # ── 설정 ─────────────────────────────────────────────────────────────
-MODEL      = "claude-sonnet-4-6"
-MAX_TOKENS = 16384
+MODEL          = "claude-sonnet-4-6"
+MAX_TOKENS     = 16384
+PROMPT_VERSION = "v1"    # SYSTEM_PROMPT 수정 시 올림
+NEWS_MAX_ITEMS = 5       # 종목당 뉴스 최대 전달 건수
 
 # ── 시스템 프롬프트 ───────────────────────────────────────────────────
 SYSTEM_PROMPT = """\
 당신은 한국 주식 단기 트레이딩 전문가입니다.
 스크리너에서 선별된 종목들의 데이터를 보고 매수 관점에서 분석합니다.
 
-판단 기준:
+[촉매 추측 금지]
+제공된 뉴스에 없는 촉매나 재료를 추측하거나 지어내지 마라. 종목명·업종만 보고 학습된 기억으로 테마·호재를 만들어내지 마라. 뉴스가 없거나 제공된 뉴스가 실질적 주가 재료가 아니면 news_catalyst=no. theme도 뉴스에서 실제 반복 확인되는 경우만 명시, 아니면 none.
+
+[판단 절차 — bear_case 우선 검토]
+각 종목을 다음 절차로 판단하라:
+1. 먼저 이 종목을 사지 말아야 할 이유(bear_case)를 1-2문장으로 작성하라.
+2. 제공된 데이터(뉴스·지표·차트)만으로 그 이유를 구체적으로 반박할 수 있는 경우에만 direction=long. 반박이 '그래도 모멘텀이 강하다' 수준의 일반론이면 기각 실패로 간주하고 neutral 또는 avoid.
+3. long 비율에 목표는 없다. 전부 avoid여도 무방하다.
+
+[판단 기준]
 - 차트 흐름: 추세 방향, 장대양봉(+5% 이상·거래량 2배 이상) 발생 및 이후 눌림 패턴
 - 기술적 지표: ATR 변동성, RSI(과매수 70↑/과매도 30↓), MACD 골든크로스, 이동평균 정렬 상태
 - 수급: 외국인·기관 5일 순매수 방향 (양수=매집, 음수=매도)
@@ -42,11 +53,12 @@ SYSTEM_PROMPT = """\
   {
     "code": "종목코드",
     "name": "종목명",
+    "bear_case": "사지 말아야 할 이유 1-2문장",
     "direction": "long | neutral | avoid",
     "score": 0-100 정수,
     "momentum_strength": "strong | moderate | weak",
     "confidence": "high | medium | low",
-    "reason": "한 문장 근거",
+    "reason": "bear_case를 구체적으로 반박한 근거 (long인 경우), 또는 매수 기각 근거 (neutral/avoid)",
     "news_catalyst": "yes | no",
     "theme": "주도테마명 또는 none",
     "risk_flag": "추격위험 | 악재 | 거래량부족 | none"
@@ -187,10 +199,10 @@ def build_analysis_input(df: pd.DataFrame) -> str:
             except (TypeError, ValueError):
                 return default
 
-        macd_cross_val = r.get("macd_cross", 0)
-        if macd_cross_val is True or macd_cross_val == 1:
+        macd_cross_val = r.get("macd_cross", "none")
+        if macd_cross_val == "golden":
             cross_str = "골든크로스"
-        elif macd_cross_val is False or macd_cross_val == -1:
+        elif macd_cross_val == "dead":
             cross_str = "데드크로스"
         else:
             cross_str = "없음"
@@ -211,13 +223,21 @@ def build_analysis_input(df: pd.DataFrame) -> str:
                 "  수급스코어  : 0.000 (중립, 데이터 미수집)"
             )
 
+        # ATR: 절대값 + 비율(%) 병기
+        atr_val     = _f("atr")
+        atr_pct_val = _f("atr_pct")
+        atr_str = (
+            f"{atr_val:.2f}원 ({atr_pct_val * 100:.1f}%)"
+            if atr_pct_val > 0 else f"{atr_val:.2f}원"
+        )
+
         block = (
             f"[{rank:>2}위] {name} ({iscd})  종합스코어: {_f('score'):.3f}\n"
             f"  현재가   : {_i('price'):,}원  등락율: {_f('change_rate'):+.2f}%\n"
             f"  거래대금 : {_f('trade_amount')/1e8:.1f}억  시가총액: {_f('market_cap')/1e8:.0f}억\n"
             "\n"
             "[기술 지표]\n"
-            f"  ATR       : {_f('atr'):.2f}\n"
+            f"  ATR       : {atr_str}\n"
             f"  거래량서지: {_f('volume_surge'):.2f}\n"
             f"  RSI14     : {_f('rsi14'):.1f}\n"
             f"  MACD      : {_f('macd'):.3f}  시그널: {_f('macd_signal'):.3f}"
@@ -235,9 +255,10 @@ def build_analysis_input(df: pd.DataFrame) -> str:
         block += "\n\n[차트 패턴]\n"
         block += detect_chart_pattern(candles)
 
-        if news:
-            block += f"\n\n[최근 뉴스 ({len(news)}건)]"
-            for n in news[:5]:
+        news_head = news[:NEWS_MAX_ITEMS]
+        if news_head:
+            block += f"\n\n[최근 뉴스 ({len(news_head)}건)]"
+            for n in news_head:
                 block += (
                     f"\n  · [{n.get('date', '')[:10]}] "
                     f"{n.get('title', '')}  ({n.get('source', '')})"
@@ -248,6 +269,23 @@ def build_analysis_input(df: pd.DataFrame) -> str:
         blocks.append(block)
 
     return f"\n{sep}\n".join(blocks) + "\n"
+
+
+def _save_llm_raw(raw: str, ts_iso: str) -> str:
+    """LLM 응답 원문을 logs/llm_raw/{timestamp}.txt 에 저장. 저장 경로 반환."""
+    raw_dir  = Path(__file__).parent / "logs" / "llm_raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = raw_dir / f"{ts_iso.replace(':', '-')}.txt"
+    raw_path.write_text(raw, encoding="utf-8")
+    return str(raw_path)
+
+
+def _safe_int_score(raw) -> int:
+    """LLM score 방어적 캐스팅. None/문자열("72.5")/정수 모두 안전하게 처리."""
+    try:
+        return int(float(raw or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def save_decision_log(decisions: list[dict], screener_df: pd.DataFrame) -> str:
@@ -270,12 +308,24 @@ def save_decision_log(decisions: list[dict], screener_df: pd.DataFrame) -> str:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{date_str}.jsonl"
 
+    # ── A-B 베이스라인 상수 (trader.py MAX_NEW_BUYS_PER_DAY / MIN_SCORE와 동기화) ──
+    N_BASELINE    = 3    # 스크리너 점수 상위 N개 = "LLM 없이 샀을 종목"
+    LLM_SCORE_MIN = 60   # llm_pick 판정 기준 (trader.py MIN_SCORE 와 동일)
+
     # screener_df를 code(=iscd) → row dict 로 인덱싱
     screener_map: dict[str, dict] = {}
     for _, row in screener_df.iterrows():
         iscd = str(row.get("iscd", ""))
         if iscd:
             screener_map[iscd] = row.to_dict()
+
+    # 베이스라인: 스크리너 점수 내림차순 상위 N개 코드
+    _scored = sorted(
+        ((str(row.get("iscd", "")), float(row.get("score", 0) or 0))
+         for _, row in screener_df.iterrows() if row.get("iscd")),
+        key=lambda x: x[1], reverse=True,
+    )
+    baseline_codes: set[str] = {code for code, _ in _scored[:N_BASELINE]}
 
     lines_written = 0
     with log_path.open("a", encoding="utf-8") as f:
@@ -291,12 +341,16 @@ def save_decision_log(decisions: list[dict], screener_df: pd.DataFrame) -> str:
                 "decision_id": f"{date_str}_{code}_{time_str}",
                 "timestamp":   ts_iso,
                 "date":        date_str,
+                # 재현성
+                "prompt_version": PROMPT_VERSION,
+                "model":          MODEL,
                 # 종목 기본
                 "code":  code,
                 "name":  d.get("name", snap.get("name", "")),
                 # 가격 (수익률 측정 기준)
                 "price_at_decision": float(price) if price else None,
                 # LLM 판단
+                "bear_case":         d.get("bear_case"),
                 "direction":         d.get("direction"),
                 "score":             d.get("score"),
                 "momentum_strength": d.get("momentum_strength"),
@@ -305,31 +359,62 @@ def save_decision_log(decisions: list[dict], screener_df: pd.DataFrame) -> str:
                 "news_catalyst":     d.get("news_catalyst"),
                 "theme":             d.get("theme"),
                 "risk_flag":         d.get("risk_flag"),
+                # A-B 베이스라인 플래그
+                "baseline_pick": code in baseline_codes,
+                "llm_pick":      (d.get("direction") == "long"
+                                  and _safe_int_score(d.get("score")) >= LLM_SCORE_MIN),
                 # 스크리너 지표 스냅샷
-                "rsi":            float(snap["rsi14"])         if snap.get("rsi14")         is not None else None,
-                "ma_aligned":     bool(snap["ma_aligned"])     if snap.get("ma_aligned")    is not None else None,
-                "volume_surge":   float(snap["volume_surge"])  if snap.get("volume_surge")  is not None else None,
-                "screener_score": float(snap["score"])         if snap.get("score")          is not None else None,
+                "atr_pct":        float(snap["atr_pct"])        if snap.get("atr_pct")        is not None else None,
+                "rsi":            float(snap["rsi14"])           if snap.get("rsi14")          is not None else None,
+                "ma_aligned":     bool(snap["ma_aligned"])       if snap.get("ma_aligned")     is not None else None,
+                "volume_surge":   float(snap["volume_surge"])    if snap.get("volume_surge")   is not None else None,
+                "screener_score": float(snap["score"])           if snap.get("score")          is not None else None,
+                "return_5d":      float(snap["return_5d"])       if snap.get("return_5d")      is not None else None,
+                "high_proximity": float(snap["high_proximity"])  if snap.get("high_proximity") is not None else None,
             }
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
             lines_written += 1
 
-    logger.info("판단 로그 저장: %s (%d줄)", log_path, lines_written)
+    logger.info("판단 로그 저장: %s (%d줄, baseline=%s)",
+                log_path, lines_written, sorted(baseline_codes))
     return str(log_path)
 
 
 def _parse_json_response(text: str) -> list[dict]:
-    """응답 텍스트에서 JSON 배열 추출 (코드 펜스 및 앞뒤 텍스트 제거)."""
+    """응답 텍스트에서 JSON 배열 추출 (코드 펜스 및 앞뒤 텍스트 제거).
+
+    1차: 전체 JSON 배열 파싱.
+    2차(1차 실패 시): 정규식으로 개별 {...} 객체를 건져 부분 복구.
+    완전 실패 시 ValueError 발생 — 호출부에서 raw 저장 후 처리.
+    """
     # 코드 펜스 제거
     text = re.sub(r"```(?:json)?\s*", "", text)
     text = re.sub(r"```\s*", "", text)
 
-    # 첫 '[' 부터 마지막 ']' 까지 (greedy) 추출
+    # 1차: 전체 배열 파싱
     start = text.find("[")
     end   = text.rfind("]")
-    if start == -1 or end == -1 or end <= start:
-        raise ValueError(f"응답에서 JSON 배열을 찾을 수 없음: {text[:300]!r}")
-    return json.loads(text[start:end + 1])
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            pass  # 2차로 진행
+
+    # 2차: 개별 객체 정규식 복구 (중첩 없는 flat JSON 객체 대상)
+    recovered: list[dict] = []
+    for m in re.finditer(r"\{[^{}]+\}", text, re.DOTALL):
+        try:
+            obj = json.loads(m.group())
+            if isinstance(obj, dict) and obj.get("code"):
+                recovered.append(obj)
+        except json.JSONDecodeError:
+            continue
+
+    if recovered:
+        logger.warning("JSON 배열 파싱 실패 — %d개 객체 부분 복구", len(recovered))
+        return recovered
+
+    raise ValueError(f"응답에서 JSON 배열을 찾을 수 없음: {text[:300]!r}")
 
 
 def analyze_candidates(df: pd.DataFrame) -> list[dict]:
@@ -340,16 +425,24 @@ def analyze_candidates(df: pd.DataFrame) -> list[dict]:
         df: screener_vps.py의 score_candidates() + collect_news() 결과
 
     Returns:
-        종목별 분석 dict 리스트.
-        각 항목: {"iscd", "name", "verdict", "reason", "risk", "entry_comment"}
-        verdict 값: "매수고려" | "관망" | "제외"
+        종목별 분석 dict 리스트. 각 항목:
+          bear_case         - 매수 반대 근거 1-2문장 (LLM이 먼저 작성)
+          direction         - "long" | "neutral" | "avoid"
+          score             - 0-100 정수
+          momentum_strength - "strong" | "moderate" | "weak"
+          confidence        - "high" | "medium" | "low"
+          reason            - bear_case 반박 근거(long) 또는 기각 근거(neutral/avoid)
+          news_catalyst     - "yes" | "no"
+          theme             - 주도테마명 또는 "none"
+          risk_flag         - "추격위험" | "악재" | "거래량부족" | "none"
     """
     if df.empty:
         logger.warning("분석할 종목이 없음")
         return []
 
     user_content = "다음 스크리너 통과 종목들을 분석해주세요:\n\n" + build_analysis_input(df)
-    logger.info("LLM 분석 시작 (종목 수: %d, 모델: %s)", len(df), MODEL)
+    logger.info("LLM 분석 시작 (종목 수: %d, 모델: %s, 프롬프트: %s)",
+                len(df), MODEL, PROMPT_VERSION)
 
     client = anthropic.Anthropic()  # ANTHROPIC_API_KEY 환경변수 자동 참조
 
@@ -374,7 +467,14 @@ def analyze_candidates(df: pd.DataFrame) -> list[dict]:
             logger.error("LLM이 텍스트 블록을 반환하지 않음")
             return []
 
-        results = _parse_json_response(raw)
+        try:
+            results = _parse_json_response(raw)
+        except (ValueError, json.JSONDecodeError) as e:
+            ts_iso   = datetime.now().isoformat(timespec="seconds")
+            raw_path = _save_llm_raw(raw, ts_iso)
+            logger.error("응답 파싱 실패 — raw 저장: %s | 오류: %s", raw_path, e)
+            return []
+
         logger.info("LLM 분석 완료: %d건", len(results))
         save_decision_log(results, df)
         return results
@@ -382,9 +482,6 @@ def analyze_candidates(df: pd.DataFrame) -> list[dict]:
     except anthropic.APIError as e:
         logger.error("Anthropic API 오류: %s", e)
         raise
-    except (ValueError, json.JSONDecodeError) as e:
-        logger.error("응답 파싱 실패: %s", e)
-        return []
 
 
 # ── 실행: 스크리너 → LLM 분석 ─────────────────────────────────────────

@@ -21,24 +21,41 @@ import pandas as pd
 
 sys.path.extend(["..",".",])
 import kis_auth as ka
-from domestic_stock_functions import inquire_balance, order_cash
+from domestic_stock_functions import (
+    inquire_balance, order_cash, inquire_daily_indexchartprice, inquire_price,
+)
+# 재시도 래퍼는 screener_vps 의 검증된 함수를 그대로 재사용
+from screener_vps import _with_retry
 
 logger = logging.getLogger(__name__)
 
 # ── 진입 파라미터 (여기서만 조정) ────────────────────────────────────
-DRY_RUN                  = False         # True: 계산만, False: 실제 주문
+DRY_RUN                  = True          # True: 계산만, False: 실제 주문 (--live 플래그로만 활성화)
 START_CAPITAL            = 10_000_000   # 기준 자본 (비중 계산용, 단위: 원)
-MAX_WEIGHT_PER_STOCK     = 0.15         # 종목당 최대 비중
+MAX_WEIGHT_PER_STOCK     = 0.15         # 종목당 최대 비중 상한
+RISK_PER_TRADE           = 0.012        # 손절 시 허용 손실 (자본의 1.2%)
+STOP_ATR_MULT            = 1.5          # 손절폭 = 1.5 × atr_pct
+STOP_CAP_PCT             = 0.12         # 손절폭 최대 12% (양수)
 MAX_HOLDINGS             = 5            # 동시 보유 최대 종목 수
 MAX_NEW_BUYS_PER_DAY     = 3            # 하루 신규 매수 최대 건수
 MIN_SCORE                = 60           # LLM score 하한 (미만은 매수 제외)
-RISK_FLAG_MULTIPLIER     = 0.5          # risk_flag 있으면 투자금 ×
-LOW_CONFIDENCE_MULTIPLIER = 0.5         # confidence == 'low'이면 투자금 ×
+MAX_PER_THEME            = 2            # 같은 테마 최대 선정 수 (none/빈값 제외)
+REGIME_MA_PERIOD         = 20           # 시장 레짐 판단 MA 기간 (영업일)
+REGIME_INDEX             = "1001"       # 코스닥 업종코드 (KIS 기준)
 ORDER_TYPE               = "01"         # "01": 시장가, "00": 지정가
 API_DELAY                = 0.5          # 주문 간 딜레이 (초)
+GAP_UP_SKIP              = 0.045        # 매수 직전 갭업 스킵 기준 (결정시 가격 대비 +4.5%↑, 최악 체결 방지)
+GAP_DOWN_SKIP            = -0.03        # 매수 직전 갭다운 스킵 기준 (결정시 가격 대비 -3%↓, 모멘텀 사망)
 
 # VPS URL 식별자 — 모의투자 도메인에만 포함됨
 _VPS_URL_MARKER = "openapivts"
+
+# 보유 상태 파일 (셀러와 공유 — buy_atr 기록용)
+_STATE_PATH = Path(__file__).parent / "logs" / "positions" / "holding_state.json"
+
+
+def _is_nan(v: float) -> bool:
+    return v != v
 
 
 # ── 안전장치 ─────────────────────────────────────────────────────────
@@ -111,6 +128,28 @@ def _cash_from_df(df2: pd.DataFrame) -> float:
         return 0.0
 
 
+def _total_valuation_from_df(df2: pd.DataFrame) -> float:
+    """잔고 df2에서 총평가금액(tot_evlu_amt) 추출. 필드 없으면 0.0."""
+    if df2.empty or "tot_evlu_amt" not in df2.columns:
+        return 0.0
+    val = df2["tot_evlu_amt"].iloc[0]
+    try:
+        return float(str(val).replace(",", "") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _pick_capital(total_evlu: float) -> float:
+    """포지션 사이징 기준 자본 = min(START_CAPITAL, 총평가금액).
+
+    총평가금액 조회 실패(<=0)면 START_CAPITAL 폴백.
+    드로다운 시 총평가금액도 줄어들어 리스크(포지션 크기)가 같이 축소된다.
+    """
+    if total_evlu and total_evlu > 0:
+        return min(START_CAPITAL, total_evlu)
+    return START_CAPITAL
+
+
 def get_holdings() -> set[str]:
     """현재 보유 중인 종목코드 집합 반환 (보유수량 > 0인 것만)."""
     df1, _ = _fetch_balance()
@@ -134,29 +173,115 @@ def _save_order_log(record: dict) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-# ── 비중 계산 ────────────────────────────────────────────────────────
+# ── 포지션 사이징 (리스크 균등) ─────────────────────────────────────
 
-def _calc_invest_amount(d: dict) -> tuple[float, float]:
+def _calc_invest_amount(atr_pct: float, capital: float) -> float:
+    """리스크 균등 포지션 사이징.
+
+    손절폭(1.5×atr_pct, 최대 12%)으로 역산해 손절 시 손실이 자본의
+    RISK_PER_TRADE(1.2%)가 되도록 투자금 결정. MAX_WEIGHT_PER_STOCK(15%) 상한 적용.
+    변동성 큰 종목(atr_pct 높음) → 적게, 작은 종목 → 많게.
     """
-    진입 규칙에 따라 종목 투자금과 비중 배율을 계산.
+    stop_pct = min(STOP_ATR_MULT * atr_pct, STOP_CAP_PCT)   # 손절폭 (양수, e.g. 0.06)
+    invest   = (capital * RISK_PER_TRADE) / stop_pct         # 손절 시 손실 = capital × 1.2%
+    return min(invest, capital * MAX_WEIGHT_PER_STOCK)       # 비중 상한 캡
+
+
+def _fetch_current_price(code: str) -> float:
+    """매수 직전 현재가 재조회 (갭 필터용). 실패 시 0.0."""
+    try:
+        df = _with_retry(inquire_price, "demo", "J", code)
+        if df is None or df.empty:
+            return 0.0
+        return float(pd.to_numeric(df.iloc[0].get("stck_prpr", 0), errors="coerce") or 0)
+    except Exception as e:
+        logger.warning("  현재가 재조회 오류 (%s): %s", code, e)
+        return 0.0
+
+
+def _classify_gap(gap: float) -> str | None:
+    """결정시 가격 대비 현재가 갭 비율로 스킵 사유 판정. 정상 범위면 None."""
+    if gap >= GAP_UP_SKIP:
+        return "갭업"
+    if gap <= GAP_DOWN_SKIP:
+        return "갭다운"
+    return None
+
+
+def _record_buy_atr(code: str, buy_price: float, buy_atr: float, date_str: str) -> None:
+    """매수 직후 holding_state에 buy_price/buy_atr 기록 (셀러 손절선 기준점)."""
+    try:
+        state: dict = {}
+        if _STATE_PATH.exists():
+            with _STATE_PATH.open(encoding="utf-8") as f:
+                state = json.load(f)
+        entry = state.get(code, {})
+        entry.update({
+            "buy_date":   entry.get("buy_date", date_str),
+            "buy_price":  buy_price,
+            "buy_atr":    buy_atr,
+            "high_price": max(float(entry.get("high_price") or buy_price), buy_price),
+        })
+        state[code] = entry
+        _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with _STATE_PATH.open("w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        logger.debug("  buy_atr 기록: %s atr=%.1f", code, buy_atr)
+    except Exception as e:
+        logger.warning("  buy_atr 기록 실패: %s — %s", code, e)
+
+
+# ── 시장 레짐 체크 ──────────────────────────────────────────────────
+
+def _check_market_regime() -> bool:
+    """코스닥 지수 vs MA{REGIME_MA_PERIOD} 비교로 레짐 판정.
 
     Returns:
-        (invest_amount, weight_mult)
-        weight_mult: risk/confidence 반영된 최종 배율
+        True  → 강세 레짐 (현재가 ≥ MA20) — 신규 매수 허용
+        False → 약세 레짐 (현재가 < MA20), 또는 조회 실패/데이터 부족 — 신규 매수 전부 스킵
+
+    조회 실패 시 안전하게 신규매수 중단(fail-closed). 급락장에 API 장애가 겹치는
+    최악의 타이밍에 진입하는 것을 막기 위함 — "데이터 없으니 일단 사자"는 위험하다.
+    레짐 필터는 신규 매수에만 적용. seller의 손절·트레일링과 무관(매도는 항상 정상 진행).
     """
-    base       = START_CAPITAL * MAX_WEIGHT_PER_STOCK
-    weight_mult = 1.0
-
-    risk = str(d.get("risk_flag", "") or "").strip()
-    if risk and risk.lower() != "none":
-        weight_mult *= RISK_FLAG_MULTIPLIER
-        logger.debug("%s: risk_flag='%s' → 비중 ×%.1f", d.get("code"), risk, RISK_FLAG_MULTIPLIER)
-
-    if str(d.get("confidence", "")).lower() == "low":
-        weight_mult *= LOW_CONFIDENCE_MULTIPLIER
-        logger.debug("%s: confidence=low → 비중 ×%.1f", d.get("code"), LOW_CONFIDENCE_MULTIPLIER)
-
-    return base * weight_mult, weight_mult
+    from datetime import timedelta
+    try:
+        today    = datetime.now()
+        date_end = today.strftime("%Y%m%d")
+        # 영업일 부족 방지: MA 기간의 3배(캘린더 기준)로 넉넉하게 조회
+        date_st  = (today - timedelta(days=REGIME_MA_PERIOD * 3)).strftime("%Y%m%d")
+        # env_dv는 이 TR의 tr_id 분기에 실질 영향이 없음(real/demo 동일 tr_id) — 실제
+        # 라우팅은 ka.auth(svr='vps')로 설정된 현재 인증 도메인을 따른다. trader.py는
+        # 항상 VPS로 인증하므로 실제 호출 환경과 맞춰 "demo"로 명시.
+        _, df = inquire_daily_indexchartprice(
+            fid_cond_mrkt_div_code = "U",
+            fid_input_iscd         = REGIME_INDEX,
+            fid_input_date_1       = date_st,
+            fid_input_date_2       = date_end,
+            fid_period_div_code    = "D",
+            env_dv                 = "demo",
+            max_depth              = 1,
+        )
+        if df is None or df.empty:
+            logger.warning("레짐 조회 실패: 코스닥 지수 데이터 없음 → 신규 진입 보류(fail-closed)")
+            return False
+        if "stck_bsop_date" in df.columns:
+            df = df.sort_values("stck_bsop_date").reset_index(drop=True)   # 과거→최신 정렬 (screener_vps와 동일 관례)
+        closes = pd.to_numeric(df["bstp_nmix_prpr"], errors="coerce").dropna()
+        if len(closes) < REGIME_MA_PERIOD:
+            logger.warning("레짐 조회 실패: 유효 종가 %d개 < 필요 %d개 → 신규 진입 보류(fail-closed)",
+                           len(closes), REGIME_MA_PERIOD)
+            return False
+        current = float(closes.iloc[-1])                          # 최신 종가 (오름차순 정렬 후 마지막)
+        ma      = float(closes.iloc[-REGIME_MA_PERIOD:].mean())
+        is_bull = current >= ma
+        logger.info("레짐 체크: 코스닥 %.2f vs MA%d %.2f → %s",
+                    current, REGIME_MA_PERIOD, ma,
+                    "강세(진입허용)" if is_bull else "약세(신규매수 스킵)")
+        return is_bull
+    except Exception as e:
+        logger.warning("레짐 조회 실패: %s → 신규 진입 보류(fail-closed)", e)
+        return False
 
 
 # ── 핵심 함수 ────────────────────────────────────────────────────────
@@ -183,11 +308,18 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
     logger.info("%s 트레이더 시작 | 계좌: %s-%s", mode_tag, trenv.my_acct, trenv.my_prod)
 
     # ── 2. 후보 필터링 ───────────────────────────────────────────────
+    def _score(d: dict) -> int:
+        """LLM score 방어적 캐스팅. None/문자열("72.5")/정수 모두 안전하게 처리."""
+        try:
+            return int(float(d.get("score") or 0))
+        except (TypeError, ValueError):
+            return 0
+
     candidates = [
         d for d in decisions
-        if d.get("direction") == "long" and int(d.get("score", 0)) >= MIN_SCORE
+        if d.get("direction") == "long" and _score(d) >= MIN_SCORE
     ]
-    candidates.sort(key=lambda d: int(d.get("score", 0)), reverse=True)
+    candidates.sort(key=_score, reverse=True)
     logger.info("매수 후보: %d건 (direction=long & score≥%d)", len(candidates), MIN_SCORE)
 
     if not candidates:
@@ -201,6 +333,14 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
     logger.info("현재 보유: %d종목 %s | 주문가능 현금: %s원",
                 len(holdings), sorted(holdings), f"{cash:,.0f}")
 
+    # 포지션 사이징 기준 자본: min(START_CAPITAL, 총평가금액) — 드로다운 시 리스크도 같이 축소
+    total_evlu = _total_valuation_from_df(df2)
+    capital    = _pick_capital(total_evlu)
+    if total_evlu <= 0:
+        logger.warning("총평가금액 조회 실패 — START_CAPITAL(%.0f원) 폴백", START_CAPITAL)
+    logger.info("포지션 사이징 기준 자본: %.0f원 (START_CAPITAL=%.0f원, 총평가금액=%.0f원)",
+                capital, START_CAPITAL, total_evlu)
+
     current_holding_count = len(holdings)
     remaining_slots = MAX_HOLDINGS - current_holding_count
     if remaining_slots <= 0:
@@ -208,39 +348,106 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
                     current_holding_count, MAX_HOLDINGS)
         return []
 
-    # ── 4. 선정: 중복 제외 + 슬롯/일일 한도 적용 ──────────────────
-    max_buys    = min(remaining_slots, MAX_NEW_BUYS_PER_DAY)
+    # ── 4. 시장 레짐 체크 (신규 매수에만 적용, 매도와 완전히 무관) ──
+    if not _check_market_regime():
+        logger.info("약세 레짐 — 신규 진입 전부 스킵 (보유 종목 매도는 seller.py에서 정상 진행)")
+        return []
+
+    # ── 5. 선정: 중복 제외 + 테마 집중 제한 + 슬롯/일일 한도 ──────
+    max_buys     = min(remaining_slots, MAX_NEW_BUYS_PER_DAY)
     to_buy: list[dict] = []
+    theme_counts: dict = {}
     for d in candidates:
         if len(to_buy) >= max_buys:
             break
         code = str(d.get("code", ""))
+        name = d.get("name", "")
         if code in holdings:
-            logger.info("  건너뜀(이미 보유): %s %s", code, d.get("name"))
+            logger.info("  건너뜀(이미 보유): %s %s", code, name)
             continue
+        # 테마 집중 제한: theme이 none/빈값이면 별도 종목 취급 (제한 없음)
+        theme = str(d.get("theme") or "").strip().lower()
+        if theme and theme != "none":
+            cnt = theme_counts.get(theme, 0)
+            if cnt >= MAX_PER_THEME:
+                logger.info("  건너뜀(테마한도%d): %s %s — 테마 '%s' 이미 %d개",
+                            MAX_PER_THEME, code, name, theme, cnt)
+                continue
+            theme_counts[theme] = cnt + 1
         to_buy.append(d)
 
-    logger.info("최종 매수 선정: %d건 (슬롯:%d, 일일한도:%d)",
-                len(to_buy), remaining_slots, MAX_NEW_BUYS_PER_DAY)
+    logger.info("최종 매수 선정: %d건 (슬롯:%d, 일일한도:%d, 테마=%s)",
+                len(to_buy), remaining_slots, MAX_NEW_BUYS_PER_DAY,
+                {k: v for k, v in theme_counts.items()} if theme_counts else "없음")
 
     # ── 5. 종목별 주문 실행 ──────────────────────────────────────────
     executed: list[dict] = []
 
     for d in to_buy:
-        code  = str(d.get("code", ""))
-        name  = d.get("name", "")
-        price = d.get("price_at_decision") or 0
-        score = d.get("score", 0)
+        code           = str(d.get("code", ""))
+        name           = d.get("name", "")
+        price_decision = d.get("price_at_decision") or 0
+        score          = d.get("score", 0)
 
-        if not price or float(price) <= 0:
+        if not price_decision or float(price_decision) <= 0:
             logger.warning("  %s %s: 현재가 없음 — 스킵", code, name)
             continue
 
-        price = float(price)
+        price_decision = float(price_decision)
 
-        # 비중 계산
-        invest_amt, weight_mult = _calc_invest_amount(d)
-        qty = int(invest_amt / price)  # 내림
+        # ATR 확인 — 스크리너 게이트 통과 종목이면 반드시 있어야 함. 없으면 데이터 이상으로 스킵
+        _atr_pct_raw = d.get("atr_pct")
+        try:
+            atr_pct_val = float(_atr_pct_raw) if _atr_pct_raw is not None else float("nan")
+        except (TypeError, ValueError):
+            atr_pct_val = float("nan")
+        if _is_nan(atr_pct_val) or atr_pct_val <= 0:
+            logger.warning("  %s %s: atr_pct 누락/이상값 — 스킵 (ATR 게이트 이상)", code, name)
+            continue
+
+        stop_pct_disp = min(STOP_ATR_MULT * atr_pct_val, STOP_CAP_PCT)   # 표시용
+
+        # ── 갭 필터: 주문 직전 현재가 재조회 (스크리너/LLM 판단 시점 대비 급변 방지) ──
+        current_price = _fetch_current_price(code)
+        if not current_price or current_price <= 0:
+            logger.warning("  %s %s: 현재가 재조회 실패 — 스킵", code, name)
+            continue
+
+        gap        = (current_price - price_decision) / price_decision
+        gap_reason = _classify_gap(gap)
+        if gap_reason:
+            logger.info(
+                "  %s %s: %s 스킵 (결정시 %.0f원 → 현재 %.0f원, %+.2f%%)",
+                code, name, gap_reason, price_decision, current_price, gap * 100,
+            )
+            _save_order_log({
+                "timestamp":    ts_iso,
+                "date":         date_str,
+                "code":         code,
+                "name":         name,
+                "시도수량":     0,
+                "가격":         current_price,
+                "투자금":       0,
+                "atr_pct":      atr_pct_val,
+                "손절폭":       stop_pct_disp,
+                "주문결과":     "스킵",
+                "KIS응답메시지": "",
+                "사유":         gap_reason,
+                "gap":          round(gap, 6),
+                "price_at_decision": price_decision,
+                "llm_score":          score,
+                "llm_direction":      d.get("direction"),
+                "llm_confidence":     d.get("confidence"),
+                "llm_risk_flag":      d.get("risk_flag"),
+                "dry_run":            DRY_RUN,
+            })
+            continue
+
+        price = current_price   # 이후 사이징·주문은 재조회한 현재가 기준
+
+        # 리스크 균등 포지션 사이징 (손절 시 자본의 1.2% 손실, capital=동적 자본)
+        invest_amt = _calc_invest_amount(atr_pct_val, capital)
+        qty = int(invest_amt / price)
 
         if qty < 1:
             logger.info("  %s %s: 계산 수량 0주 (투자금 %.0f원 / %.0f원) — 스킵",
@@ -260,8 +467,10 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
             order_amt = qty * price
 
         logger.info(
-            "%s 주문 예정 | %s(%s) | %d주 | 단가 %.0f원 | 투자금 %.0f원 | 비중배율 %.2f",
-            mode_tag, name, code, qty, price, order_amt, weight_mult
+            "%s 주문 예정 | %s(%s) | %d주 | 단가 %.0f원 | 투자금 %.0f원 | "
+            "atr_pct %.1f%% 손절폭 %.1f%%",
+            mode_tag, name, code, qty, price, order_amt,
+            atr_pct_val * 100, stop_pct_disp * 100,
         )
 
         # ── 주문 실행 (또는 dry-run) ──────────────────────────────
@@ -289,6 +498,10 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
                     cash          -= order_amt   # 잔고 차감 (근사치)
                     logger.info("  주문 성공: %s %s %d주 (주문번호: %s)",
                                 code, name, qty, result_msg)
+                    # 매수 시점 ATR 상태 저장 (셀러 손절선 기준점)
+                    _atr_abs = d.get("atr")
+                    if _atr_abs is not None and not _is_nan(float(_atr_abs)):
+                        _record_buy_atr(code, price, float(_atr_abs), date_str)
                 else:
                     result_status = "실패"
                     result_msg    = "API 응답 없음 (빈 DataFrame)"
@@ -313,9 +526,11 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
             "시도수량":     qty,
             "가격":         price,
             "투자금":       order_amt,
-            "비중배율":     weight_mult,
+            "atr_pct":      atr_pct_val,
+            "손절폭":       stop_pct_disp,
             "주문결과":     result_status,
             "KIS응답메시지": result_msg,
+            "사유":         None,
             # LLM 판단 참고
             "llm_score":          score,
             "llm_direction":      d.get("direction"),
@@ -331,6 +546,108 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
     return executed
 
 
+# ── 필터 검증 테스트 (가짜 데이터, python trader.py test) ───────────
+
+def _run_tests() -> None:
+    """테마 집중 제한·시장 레짐 필터를 검증. API 호출 최소화."""
+    print(f"\n{'='*64}\n  trader.py 필터 검증\n{'='*64}")
+    print(f"  MAX_PER_THEME={MAX_PER_THEME}  REGIME_MA_PERIOD={REGIME_MA_PERIOD}  REGIME_INDEX={REGIME_INDEX!r}\n")
+
+    # ── 1. 테마 집중 제한 (가짜 후보, API 없음) ─────────────────
+    def _theme_select(cands: list[dict]) -> list[dict]:
+        """execute_buys 내부 테마 필터 로직 독립 실행."""
+        theme_counts: dict = {}
+        result = []
+        for d in cands:
+            theme = str(d.get("theme") or "").strip().lower()
+            if theme and theme != "none":
+                cnt = theme_counts.get(theme, 0)
+                if cnt >= MAX_PER_THEME:
+                    continue
+                theme_counts[theme] = cnt + 1
+            result.append(d)
+        return result
+
+    print("─"*64)
+    print("  [1] 테마 집중 제한")
+
+    # A. 같은 테마 3개 → 2개만
+    cands_a = [
+        {"code": "A001", "name": "A1", "theme": "반도체", "score": 90},
+        {"code": "A002", "name": "A2", "theme": "반도체", "score": 85},
+        {"code": "A003", "name": "A3", "theme": "반도체", "score": 80},   # 스킵
+        {"code": "A004", "name": "A4", "theme": "2차전지", "score": 75},
+    ]
+    res_a = _theme_select(cands_a)
+    ok_a  = ([d["code"] for d in res_a] == ["A001", "A002", "A004"])
+    print(f"  A. 반도체 3개 → 2개: {'✅' if ok_a else '❌'}  "
+          f"선정={[d['code'] for d in res_a]}  (기대: A001,A002,A004)")
+
+    # B. none/빈값은 무제한
+    cands_b = [
+        {"code": "B001", "theme": "none"},
+        {"code": "B002", "theme": ""},
+        {"code": "B003", "theme": None},
+        {"code": "B004", "theme": "none"},
+    ]
+    res_b = _theme_select(cands_b)
+    ok_b  = len(res_b) == 4
+    print(f"  B. none/빈값 4개 → 전부 통과: {'✅' if ok_b else '❌'}  "
+          f"선정={len(res_b)}개  (기대: 4개)")
+
+    # C. 혼합
+    cands_c = [
+        {"code": "C001", "theme": "AI",   "score": 90},
+        {"code": "C002", "theme": "AI",   "score": 85},
+        {"code": "C003", "theme": "AI",   "score": 80},   # 스킵
+        {"code": "C004", "theme": "none", "score": 75},   # 통과
+    ]
+    res_c  = _theme_select(cands_c)
+    ok_c   = ([d["code"] for d in res_c] == ["C001", "C002", "C004"])
+    print(f"  C. AI 3개+none 1개 → AI 2개+none 1개: {'✅' if ok_c else '❌'}  "
+          f"선정={[d['code'] for d in res_c]}")
+
+    # ── 2. 레짐 MA 계산 로직 (가짜 종가) ───────────────────────
+    print()
+    print("─"*64)
+    print("  [2] 레짐 MA 계산 로직 (가짜 종가, API 없음)")
+    for label, closes, expected in [
+        ("강세: 현재(110) > MA20(100)",  [110.0] + [100.0] * 19, True),
+        ("약세: 현재(90)  < MA20(100)",  [90.0]  + [100.0] * 19, False),
+        ("경계: 현재(100) == MA20(100)", [100.0] * 20,            True),   # >= → True
+    ]:
+        s       = pd.Series(closes)
+        current = float(s.iloc[0])
+        ma      = float(s.iloc[:REGIME_MA_PERIOD].mean())
+        result  = current >= ma
+        ok      = result == expected
+        print(f"  {label}: 현재={current:.0f} MA={ma:.1f} "
+              f"→ {'강세' if result else '약세'}  {'✅' if ok else '❌'}")
+
+    # ── 3. 실제 코스닥 레짐 조회 ────────────────────────────────
+    print()
+    print("─"*64)
+    print("  [3] 실제 코스닥 레짐 (API 호출)")
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).parent / ".env")
+    ka.auth(svr="vps")
+    is_bull = _check_market_regime()
+    print(f"  → {'강세(진입허용) ✅' if is_bull else '약세(신규매수 스킵) ⚠️'}")
+
+    # ── 4. 레짐이 seller에 영향 없는지 구조 확인 ─────────────
+    print()
+    print("─"*64)
+    print("  [4] 레짐 필터는 trader.execute_buys()에만 적용 (seller 무관)")
+    import inspect, importlib
+    seller = importlib.import_module("seller")
+    seller_src = inspect.getsource(seller)
+    no_regime_in_seller = "_check_market_regime" not in seller_src
+    print(f"  seller.py에 _check_market_regime 없음: {'✅' if no_regime_in_seller else '❌'}")
+
+    print()
+    print("="*64)
+
+
 # ── 직접 실행 ────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import os
@@ -339,6 +656,14 @@ if __name__ == "__main__":
     load_dotenv(_Path(__file__).parent / ".env")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s - %(message)s")
+
+    if len(sys.argv) > 1 and sys.argv[1] == "test":
+        _run_tests()
+        raise SystemExit(0)
+
+    if "--live" in sys.argv:
+        DRY_RUN = False
+        logger.info("--live 플래그 감지 → 실제 주문 모드")
 
     # 스크리너 + LLM 분석 결과 가져오기
     logger.info("스크리너 실행 중...")
@@ -357,12 +682,18 @@ if __name__ == "__main__":
         logger.error("LLM 분석 결과 없음 — 종료")
         raise SystemExit(0)
 
-    # 가격 정보 보완: decisions의 price_at_decision이 없으면 screener_df에서 주입
-    _price_map = {str(r["iscd"]): float(r.get("price", 0) or 0)
-                  for _, r in _df.iterrows()}
+    # 가격·ATR 정보 보완: decisions에 없으면 screener_df에서 주입
+    _price_map   = {str(r["iscd"]): float(r.get("price", 0) or 0)      for _, r in _df.iterrows()}
+    _atr_map     = {str(r["iscd"]): r.get("atr")                       for _, r in _df.iterrows()}
+    _atr_pct_map = {str(r["iscd"]): r.get("atr_pct")                   for _, r in _df.iterrows()}
     for _d in _decisions:
+        _c = str(_d.get("code", ""))
         if not _d.get("price_at_decision"):
-            _d["price_at_decision"] = _price_map.get(str(_d.get("code", "")), 0)
+            _d["price_at_decision"] = _price_map.get(_c, 0)
+        if _d.get("atr") is None:
+            _d["atr"]     = _atr_map.get(_c)
+        if _d.get("atr_pct") is None:
+            _d["atr_pct"] = _atr_pct_map.get(_c)
 
     logger.info(
         "\n%s\nDRY_RUN=%s | 분석 종목 %d건\n%s",
@@ -375,6 +706,8 @@ if __name__ == "__main__":
     print(f"주문 내역 ({len(_orders)}건)")
     print(f"{'='*50}")
     for _o in _orders:
+        _atr_p = _o.get("atr_pct") or 0
+        _stp   = _o.get("손절폭") or 0
         print(f"  {_o['주문결과']:6s}  {_o['name']}({_o['code']})  "
               f"{_o['시도수량']}주 × {_o['가격']:,.0f}원 = {_o['투자금']:,.0f}원  "
-              f"(배율:{_o['비중배율']:.2f}  score:{_o['llm_score']})")
+              f"(atr:{_atr_p*100:.1f}%  손절폭:{_stp*100:.1f}%  score:{_o['llm_score']})")
