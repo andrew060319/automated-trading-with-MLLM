@@ -1,6 +1,12 @@
 """
-Seller — 보유 종목 자동 매도 판정·실행 (KIS 모의투자 VPS)
-============================================================
+Seller — 보유기간 기반 매도 판정: 기간초과 LLM 판단 + 기간하드캡 (KIS 모의투자 VPS)
+====================================================================================
+손절·트레일링은 이 파일이 아니라 poller.py가 전담한다. 국내 증시엔 서버 스탑로스가
+없어, seller.py처럼 하루 몇 번 도는 배치만으로는 손절이 "체크 시점에만 보장"되는
+문제가 있었다 — poller.py가 장중 5분 간격으로 전 종목을 감시하는 사실상의 스탑로스
+엔진이다. 손절·트레일링 계산식(compute_metrics/compute_exit_line)은 exit_logic.py에
+있고 seller.py·poller.py가 함께 import한다 (중복 정의 금지).
+
 안전장치: 반드시 모의투자(VPS) 환경에서만 동작.
          실전 환경이 감지되면 즉시 예외를 발생시키고 주문하지 않음.
 
@@ -8,14 +14,12 @@ DRY_RUN = True  → 계산·로그만, 실제 주문 API 호출 없음 (기본�
 DRY_RUN = False → 실제 매도 주문 실행 (--live 플래그로만 활성화, trader.py와 동일 방식)
 
 매도 규칙 (보유 종목별, 먼저 걸리는 규칙 우선):
-  1. 손절          : 현재가 <= 매수가 - 1.5×buy_atr (최대 손절폭 -12% 캡)
-                     buy_atr = 매수 시점 ATR(holding_state 고정값). ATR 없으면 -12% 캡 폴백.
-  2. 트레일링익절  : 최고가 >= 매수가 + 2.5×buy_atr 도달 시 발동,
-                     이후 현재가 <= max(최고가 - 1.0×buy_atr, 매수가×1.01) 이면 익절
-  3. 기간하드캡    : 보유영업일 > HARD_MAX_HOLDING_DAYS → LLM 무관 무조건 매도(정리)
+  1. 기간하드캡    : 보유영업일 > HARD_MAX_HOLDING_DAYS → LLM 무관 무조건 매도(정리)
                      (LLM이 계속 hold로 폴백해도 무기한 보유되는 것을 방지)
-  4. 기간초과      : 보유영업일 > MAX_HOLDING_DAYS → LLM 판단
-  5. 회색지대      : 위 어디에도 안 걸림          → LLM 판단
+  2. 기간초과      : 보유영업일 > MAX_HOLDING_DAYS → LLM 판단(hold/sell)
+  3. 정상보유      : 위 어디에도 안 걸림(7영업일 이하) → LLM 호출 없이 그냥 보유
+                     (매일 전종목 LLM 판정하던 회색지대 제거 — 스윙 특성상 며칠 내
+                     결판나야 정상이고, 매일 판정은 플립플롭만 유발한다)
 
 보유일수는 영업일(주말 제외 근사, 공휴일 미반영) 기준.
 
@@ -51,6 +55,8 @@ from screener_vps import (
 from trader import _fetch_balance, _VPS_URL_MARKER
 # 보유 종목 LLM 입력 구성에 차트 흐름/패턴 포매터 재사용
 from llm_analyzer import format_price_flow, detect_chart_pattern, _parse_json_response
+# 손절·트레일링 계산은 여기서 재정의하지 않고 exit_logic 에서 그대로 재사용 (poller.py와 공유)
+from exit_logic import compute_metrics, _is_nan
 
 logger = logging.getLogger(__name__)
 
@@ -59,20 +65,13 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════════
 DRY_RUN              = True     # True: 계산·로그만, False: 실제 매도 주문 (--live 플래그로만 활성화)
 
-# ── 손절: ATR 기반 (매수 시점 buy_atr 고정값 사용) ───────────────────
-STOP_ATR_MULT        = 1.5      # 손절폭 = 1.5 × buy_atr (매수가 기준)
-STOP_CAP             = -0.12    # 손절폭 상한 (최대 -12%)
-# ── 트레일링: ATR 기반 발동·폭 ───────────────────────────────────────
-ACTIVATE_ATR_MULT    = 2.5      # 발동선 = 매수가 + 2.5 × buy_atr (손익비 1.67:1)
-TRAIL_ATR_MULT       = 1.0      # 트레일폭 = 1.0 × buy_atr
-MIN_PROFIT_ON_TRAIL  = 0.01     # 트레일 익절 최소 보장 수익 (본전+1%, 수수료·거래세 커버)
 MAX_HOLDING_DAYS      = 7        # 보유영업일 초과 시 LLM 판단 대상 (영업일 기준)
 HARD_MAX_HOLDING_DAYS = 12       # 보유영업일 하드캡 — LLM 무관 무조건 매도 (LLM 무한보유 방지)
 
 ORDER_TYPE           = "01"     # "01": 시장가, "00": 지정가
 API_DELAY            = 1.0      # API 호출 간 딜레이 (초, rate limit 대응)
 
-# ── LLM (기간초과·회색지대 판단) ─────────────────────────────────────
+# ── LLM (기간초과 판단) ───────────────────────────────────────────────
 LLM_MODEL            = "claude-sonnet-4-6"
 LLM_MAX_TOKENS       = 8192
 
@@ -86,14 +85,20 @@ _ORDERS_DIR   = _BASE_DIR / "logs" / "orders"
 
 LLM_SELL_SYSTEM_PROMPT = """\
 당신은 한국 주식 단기 트레이딩의 '매도' 전문가입니다.
-이미 보유 중인 종목이 기계적 손절·트레일링익절 규칙에는 걸리지 않았지만,
-보유기간이 길어졌거나(기간초과) 애매한 구간(회색지대)에 있습니다.
+이미 보유 중인 종목이 기계적 손절·트레일링익절 규칙에는 걸리지 않았지만
+보유기간이 7영업일을 넘겨(기간초과) 매도 여부를 재검토해야 합니다.
 각 종목의 보유 손익·기술 지표·뉴스를 보고 계속 보유(hold)할지 매도(sell)할지 판단하세요.
+
+[추측 금지]
+제공된 데이터(지표·뉴스·차트)에 없는 것을 추측하지 마라. 추세 훼손(역배열 전환,
+MACD 데드크로스, MA20 이탈)이나 진입 근거 소멸이 데이터로 명확히 확인될 때만
+sell로 판단하라. 데이터가 애매하거나 판단 근거가 부족하면 '느낌'으로 매도하지
+말고 hold로 유지하라.
 
 판단 기준:
 - 추세 훼손(역배열 전환, MACD 데드크로스, MA20 이탈)·악재 뉴스 → 매도 우위
 - 추세 유지·재상승 여력·우호적 수급/재료 → 보유 우위
-- 기간초과라도 추세가 살아있으면 보유 가능, 동력 소진이면 매도
+- 기간초과라도 추세가 살아있으면 보유 가능, 동력 소진이 데이터로 확인되면 매도
 
 반드시 아래 JSON 배열만 출력하세요 (코드블록·설명 없이 순수 JSON):
 [
@@ -114,94 +119,30 @@ def _assert_vps() -> None:
         )
 
 
-# ── 매도 규칙 계산 (순수 함수) ───────────────────────────────────────
+# ── 매도 규칙 판정 (순수 함수, 보유기간 기준) ─────────────────────────
 
-def _is_nan(v: float) -> bool:
-    """NaN 판별 (math/numpy 의존 없이)."""
-    return v != v
+def classify(holding_days: int) -> tuple[str, str]:
+    """보유기간 기준 매도 판정 (순수 함수). 손절·트레일링은 poller.py 전담 — 여기선 다루지 않음.
 
+    action: "sell" (하드캡 확정 매도) | "llm" (LLM 판단 필요) | "hold" (LLM 미호출, 그냥 보유)
 
-def compute_metrics(avg_price: float, current_price: float, high_price: float,
-                    buy_atr: float) -> dict:
-    """ATR 기반 손절·트레일링 메트릭 계산.
-
-    buy_atr: 매수 시점 ATR(절대값, 원). holding_state.buy_atr 에서 가져옴(매일 재계산 아님).
-             NaN이면 손절 캡(STOP_CAP=-12%) 폴백, 트레일링 비활성.
-
-    손절선   = 매수가 - 1.5×buy_atr  (최대 손절폭 -12%)
-    발동선   = 매수가 + 2.5×buy_atr  (고점이 이 가격에 닿아야 트레일링 켜짐)
-    트레일선 = max(고점 - 1.0×buy_atr, 매수가×1.01)  (발동 후에만 작동)
-    """
-    max_profit_rate = (high_price - avg_price) / avg_price if avg_price > 0 else 0.0
-    pnl_rate        = (current_price - avg_price) / avg_price if avg_price > 0 else 0.0
-    breakeven_floor = avg_price * (1 + MIN_PROFIT_ON_TRAIL)
-
-    if _is_nan(buy_atr) or buy_atr <= 0 or avg_price <= 0:
-        # ATR 없음 — 손절 캡 폴백, 트레일링 비활성
-        buy_atr_pct      = float("nan")
-        stop_pct         = STOP_CAP
-        trailing_active  = False
-        activate_abs     = float("nan")
-        trail_exit_price = float("nan")
-    else:
-        buy_atr_pct     = buy_atr / avg_price
-        raw_stop        = -(STOP_ATR_MULT * buy_atr_pct)        # 음수, e.g. -0.06
-        stop_pct        = max(raw_stop, STOP_CAP)               # 캡 적용 (예: -0.06 → -0.06, -0.15 → -0.12)
-        activate_abs    = avg_price + ACTIVATE_ATR_MULT * buy_atr
-        trailing_active = high_price >= activate_abs
-        if trailing_active:
-            trail_line       = high_price - TRAIL_ATR_MULT * buy_atr
-            trail_exit_price = max(trail_line, breakeven_floor)  # 본전+1% 마지노선
-        else:
-            trail_exit_price = float("nan")
-
-    stop_price = avg_price * (1 + stop_pct)
-    return {
-        "avg_price":        avg_price,
-        "current_price":    current_price,
-        "high_price":       high_price,
-        "buy_atr":          buy_atr,
-        "buy_atr_pct":      buy_atr_pct,
-        "pnl_rate":         pnl_rate,
-        "max_profit_rate":  max_profit_rate,
-        "stop_pct":         stop_pct,           # 실제 손절률 (음수, 예: -0.06)
-        "stop_price":       stop_price,
-        "trailing_active":  trailing_active,    # 발동 여부 (고점 >= activate_abs)
-        "activate_abs":     activate_abs,       # 발동 절대가
-        "trail_exit_price": trail_exit_price,   # 익절 트리거가 (발동 전엔 NaN)
-        "breakeven_floor":  breakeven_floor,
-    }
-
-
-def classify(metrics: dict, holding_days: int) -> tuple[str, str]:
-    """매도 규칙을 우선순위 순으로 적용해 (action, reason) 반환.
-
-    action: "sell" (규칙 확정 매도) | "llm" (LLM 판단 필요)
-
-    손절(1번): buy_atr NaN이면 STOP_CAP(-12%) 폴백으로 항상 판정 가능.
-    트레일링(2번): trailing_active=True이고 현재가가 trail_exit_price 이하일 때만 발동.
-    하드캡(3번): 보유영업일 > HARD_MAX_HOLDING_DAYS 이면 LLM 무관하게 무조건 매도.
+    하드캡(1번): 보유영업일 > HARD_MAX_HOLDING_DAYS 이면 LLM 무관하게 무조건 매도.
                  LLM이 계속 hold로 폴백해 종목이 무기한 보유되는 것을 막는 안전장치.
+    기간초과(2번): 보유영업일 > MAX_HOLDING_DAYS 이면 LLM 판단.
+    정상보유(3번): 그 외(7영업일 이하)는 LLM 호출 없이 hold — 스윙 특성상 며칠 내
+                   결판나야 정상이고, 매일 전종목 LLM 판정(회색지대)은 플립플롭만
+                   유발하므로 제거했다.
     """
-    # 1. 손절 (ATR 기반, buy_atr NaN이면 STOP_CAP(-12%) 폴백 — 항상 체크)
-    if metrics["pnl_rate"] <= metrics["stop_pct"]:
-        return "sell", "손절"
-
-    # 2. 트레일링 익절 (발동 후 트레일선 이탈)
-    if metrics["trailing_active"] and not _is_nan(metrics["trail_exit_price"]):
-        if metrics["current_price"] <= metrics["trail_exit_price"]:
-            return "sell", "트레일링익절"
-
-    # 3. 기간 하드캡 (LLM 무한보유 방지 — LLM 판단을 거치지 않고 강제 정리)
+    # 1. 기간 하드캡 (LLM 무한보유 방지 — LLM 판단을 거치지 않고 강제 정리)
     if holding_days > HARD_MAX_HOLDING_DAYS:
         return "sell", "기간하드캡"
 
-    # 4. 기간초과 → LLM
+    # 2. 기간초과 → LLM
     if holding_days > MAX_HOLDING_DAYS:
         return "llm", "기간초과"
 
-    # 5. 회색지대 → LLM
-    return "llm", "회색지대"
+    # 3. 정상보유 → LLM 미호출, 그냥 보유
+    return "hold", "정상보유"
 
 
 # ── 보유 종목 조회 ───────────────────────────────────────────────────
@@ -585,11 +526,13 @@ def run_seller() -> list[dict]:
         time.sleep(API_DELAY)
 
     # 3. 상태 갱신 (최고가/매수일/매수가/매수시ATR) — 일봉 고가 반영
+    #    손절·트레일링은 poller.py가 장중 실시간으로 담당하므로 여기선 갱신만 하고
+    #    판정에는 쓰지 않는다 (high_price/buy_atr는 poller.py와 상태 공유 목적).
     state = update_holding_state(state, positions, atr_by_code, date_str, candles_by_code)
 
-    # 4. 규칙 판정 (손절·트레일링·기간초과·회색지대)
+    # 4. 규칙 판정 (기간하드캡·기간초과만 — 손절·트레일링은 poller.py 전담)
     confirmed_sells: list[tuple[dict, dict, str]] = []   # (position, metrics, reason)
-    llm_items: list[dict] = []                            # 기간초과·회색지대
+    llm_items: list[dict] = []                            # 기간초과만
 
     for p in positions:
         code = p["code"]
@@ -600,33 +543,25 @@ def run_seller() -> list[dict]:
         # buy_atr: 매수 시점 고정값 (holding_state에서 로드). 매일 재계산 아님.
         _raw_atr = st.get("buy_atr")
         buy_atr  = float(_raw_atr) if _raw_atr is not None else float("nan")
-        if _is_nan(buy_atr):
-            logger.warning("  %s %s: buy_atr 없음 — STOP_CAP(%.0f%%) 폴백, 트레일링 비활성",
-                           code, p["name"], STOP_CAP * 100)
 
+        # metrics는 판정에 쓰지 않고 LLM 프롬프트·로그의 손익 컨텍스트로만 사용
         metrics = compute_metrics(p["avg_price"], p["current_price"], high, buy_atr)
-        action, reason = classify(metrics, hdays)
+        action, reason = classify(hdays)
 
-        act_disp   = "ATR없음" if _is_nan(metrics["activate_abs"]) else f"{metrics['activate_abs']:,.0f}원"
-        trail_disp = ("미발동" if not metrics["trailing_active"] else
-                      ("NaN" if _is_nan(metrics["trail_exit_price"])
-                       else f"{metrics['trail_exit_price']:,.0f}원"))
         logger.info(
-            "  %s %s | 손익 %.2f%% | 손절 %.1f%%(≤%.0f원) 발동 %s 익절선 %s | "
-            "최고수익 %.2f%% | 보유 %d일 → %s(%s)",
-            code, p["name"], metrics["pnl_rate"] * 100, metrics["stop_pct"] * 100,
-            metrics["stop_price"], act_disp, trail_disp,
-            metrics["max_profit_rate"] * 100, hdays, action, reason,
+            "  %s %s | 손익 %.2f%% | 보유 %d일 → %s(%s)",
+            code, p["name"], metrics["pnl_rate"] * 100, hdays, action, reason,
         )
 
         if action == "sell":
             confirmed_sells.append((p, metrics, reason))
-        else:  # llm — 기간초과·회색지대만 일봉(보유분 재사용)+뉴스 추가 수집
+        elif action == "llm":  # 기간초과만 일봉(보유분 재사용)+뉴스 추가 수집
             llm_items.append({
                 "position": p, "metrics": metrics,
                 "reason": reason, "holding_days": hdays,
                 "_candles": candles_by_code.get(code),
             })
+        # action == "hold": 정상보유(7영업일 이하) — LLM 미호출, 아무것도 안 함
 
     # 5. LLM 판단 대상만 지표·뉴스·수급 수집 (불필요한 호출 방지)
     if llm_items:
@@ -674,77 +609,35 @@ def run_seller() -> list[dict]:
 # ── 분기 검증 테스트 (가짜 데이터, API 호출 없음) ────────────────────
 
 def _run_tests() -> None:
-    """규칙별 분기를 가짜 보유 데이터로 검증. 실제 API/주문 없음."""
+    """보유기간 규칙별 분기를 가짜 데이터로 검증. 실제 API/주문 없음.
+    손절·트레일링 계산 자체는 더 이상 seller.py 소관이 아님 — `python exit_logic.py`
+    로 검증한다 (poller.py도 그 계산을 그대로 재사용)."""
     print(f"\n{'='*72}\n  seller.py 분기 검증 (가짜 데이터, API 미사용)\n{'='*72}")
-    print(f"  상수: STOP_ATR_MULT={STOP_ATR_MULT} STOP_CAP={STOP_CAP:+.0%}  "
-          f"ACTIVATE_ATR_MULT={ACTIVATE_ATR_MULT} TRAIL_ATR_MULT={TRAIL_ATR_MULT}  "
-          f"본전+{MIN_PROFIT_ON_TRAIL:.0%}  기간={MAX_HOLDING_DAYS}영업일  "
-          f"하드캡={HARD_MAX_HOLDING_DAYS}영업일\n")
+    print(f"  상수: 기간초과={MAX_HOLDING_DAYS}영업일  하드캡={HARD_MAX_HOLDING_DAYS}영업일\n")
 
-    def _p(v: float) -> str:
-        return "NaN" if _is_nan(v) else f"{v*100:.2f}%"
-
-    def _r(v: float) -> str:
-        return "NaN" if _is_nan(v) else f"{v:,.1f}"
-
-    def show(label: str, metrics: dict, hdays: int, expect: str) -> None:
-        action, reason = classify(metrics, hdays)
+    def show(label: str, hdays: int, expect: str) -> None:
+        action, reason = classify(hdays)
         ok = "✅" if reason == expect or action == expect else "❌"
-        print(f"[{label}] {ok} 판정: {action} / {reason}  (기대: {expect})")
-        print(f"     buy_atr_pct={_p(metrics['buy_atr_pct'])}  손익={metrics['pnl_rate']*100:+.2f}%  "
-              f"최고수익={metrics['max_profit_rate']*100:+.2f}%  보유={hdays}일")
-        print(f"     stop_pct={metrics['stop_pct']*100:+.2f}%  stop_price={_r(metrics['stop_price'])}  "
-              f"trailing_active={metrics['trailing_active']}  "
-              f"trail_exit={_r(metrics['trail_exit_price'])}\n")
+        print(f"[{label}] {ok} 판정: {action} / {reason}  (기대: {expect}, 보유={hdays}영업일)")
 
-    # ── 손절 테스트 ──────────────────────────────────────────────────
-    # A. atr_pct=4% → 손절폭=1.5×4%=6%, stop_price=9400
-    #    current=9300 (-7% <= -6%) → 손절 ✓
-    show("A 손절(atr_pct=4%, 손절폭 6%)",
-         compute_metrics(10000, 9300, 10000, 400), 1, "손절")
+    # A. 정상보유 (7영업일 이하) → hold, LLM 미호출
+    show("A 정상보유(3영업일)", 3, "정상보유")
+    show("A' 정상보유 경계(7영업일)", MAX_HOLDING_DAYS, "정상보유")
+    action_a, _ = classify(3)
+    print(f"     ⮕ 핵심검증: action=='hold' (LLM 미경유)? {'✅' if action_a == 'hold' else '❌'}\n")
 
-    # B. atr_pct=10% → raw손절폭=15% → STOP_CAP(-12%) 적용, stop_price=8800
-    #    current=8700 (-13% <= -12%) → 손절. stop_pct == -12% 확인
-    b_m = compute_metrics(10000, 8700, 10000, 1000)  # buy_atr=1000(10%×10000)
-    show("B 손절 캡(atr_pct=10%, 15%→12%)", b_m, 1, "손절")
-    cap_ok = abs(b_m["stop_pct"] - STOP_CAP) < 1e-9
-    print(f"     ⮕ 핵심검증: stop_pct=={STOP_CAP:+.0%} (STOP_CAP 적용됨)? {'✅' if cap_ok else '❌'}\n")
+    # B. 기간초과 (8영업일) → llm
+    show("B 기간초과(8영업일)", MAX_HOLDING_DAYS + 1, "기간초과")
+    action_b, _ = classify(MAX_HOLDING_DAYS + 1)
+    print(f"     ⮕ 핵심검증: action=='llm'? {'✅' if action_b == 'llm' else '❌'}\n")
 
-    # ── 트레일링 발동 테스트 ─────────────────────────────────────────
-    # C. atr_pct=6%, buy_atr=600: activate_abs=10000+2.5×600=11500
-    #    high=11600 (>=11500 발동!), trail_exit=max(11600-600, 10100)=max(11000,10100)=11000
-    #    current=11000 (<=11000) → 트레일링익절 ✓
-    c_m = compute_metrics(10000, 11000, 11600, 600)
-    show("C 트레일링 발동+익절(atr_pct=6%)", c_m, 2, "트레일링익절")
-    act_ok = c_m["trailing_active"] is True
-    print(f"     ⮕ 핵심검증: trailing_active=True? {'✅' if act_ok else '❌'}  "
-          f"trail_exit={_r(c_m['trail_exit_price'])}\n")
+    # C. 기간초과 경계 (하드캡 정확히 12영업일) → 아직 llm (하드캡은 '>' 조건)
+    show("C 기간초과 경계(하드캡 직전, 12영업일)", HARD_MAX_HOLDING_DAYS, "기간초과")
 
-    # D. 발동 미달: high=11400 (<11500, NOT activated) → 트레일링 안 켜짐 → 회색지대
-    d_m = compute_metrics(10000, 11200, 11400, 600)
-    show("D 트레일링 미발동(high<발동선)", d_m, 2, "회색지대")
-    inactive_ok = d_m["trailing_active"] is False
-    print(f"     ⮕ 핵심검증: trailing_active=False? {'✅' if inactive_ok else '❌'}\n")
-
-    # ── 본전+1% 마지노선 테스트 ──────────────────────────────────────
-    # E. buy_atr=600, high=12000: trail_line=12000-600=11400, floor=10100
-    #    trail_exit=max(11400,10100)=11400, current=11300(<=11400) → 익절
-    e_m = compute_metrics(10000, 11300, 12000, 600)
-    show("E 본전+1% 마지노선", e_m, 1, "트레일링익절")
-    floor_ok = e_m["trail_exit_price"] >= 10000 * (1 + MIN_PROFIT_ON_TRAIL) - 1e-6
-    print(f"     ⮕ 핵심검증: trail_exit({_r(e_m['trail_exit_price'])}) "
-          f">= 본전+1%({10000*(1+MIN_PROFIT_ON_TRAIL):,.0f})? {'✅' if floor_ok else '❌'}\n")
-
-    # ── 기간초과 테스트 ───────────────────────────────────────────────
-    # F. 보유 10영업일, +5% (손절·트레일 미해당) → 기간초과(LLM)
-    show("F 기간초과(10영업일)", compute_metrics(10000, 10500, 10800, 600), 10, "기간초과")
-
-    # ── 기간 하드캡 테스트 ────────────────────────────────────────────
-    # H. 보유 하드캡+1영업일, 손절·트레일 미해당 → LLM 무관 무조건 매도(정리)
-    h_m = compute_metrics(10000, 10500, 10800, 600)
-    show(f"H 기간하드캡({HARD_MAX_HOLDING_DAYS + 1}영업일)", h_m, HARD_MAX_HOLDING_DAYS + 1, "기간하드캡")
-    action_h, reason_h = classify(h_m, HARD_MAX_HOLDING_DAYS + 1)
-    hardcap_ok = (action_h == "sell" and reason_h == "기간하드캡")
+    # D. 기간 하드캡 (13영업일) → sell, LLM 무관
+    show("D 기간하드캡(13영업일)", HARD_MAX_HOLDING_DAYS + 1, "기간하드캡")
+    action_d, reason_d = classify(HARD_MAX_HOLDING_DAYS + 1)
+    hardcap_ok = (action_d == "sell" and reason_d == "기간하드캡")
     print(f"     ⮕ 핵심검증: action=='sell' and reason=='기간하드캡' (LLM 미경유)? "
           f"{'✅' if hardcap_ok else '❌'}\n")
 
@@ -762,15 +655,13 @@ def _run_tests() -> None:
           f"→ 영업일 {_biz_days}일  {'✅' if biz_ok else '❌'}  "
           f"(np.busday_count 직접계산 대비 일치? 기대 {_expect_biz}일)\n")
 
-    # ── ATR NaN 폴백 테스트 ──────────────────────────────────────────
-    # G. buy_atr=NaN → STOP_CAP(-12%) 폴백, trailing_active=False
-    #    current=8700 (-13% <= -12%) → 손절
-    g_m = compute_metrics(10000, 8700, 10000, float("nan"))
-    show("G ATR없음→STOP_CAP폴백", g_m, 1, "손절")
-    trail_off = g_m["trailing_active"] is False
-    stop_cap  = abs(g_m["stop_pct"] - STOP_CAP) < 1e-9
-    print(f"     ⮕ 핵심검증: trailing_active=False? {'✅' if trail_off else '❌'}  "
-          f"stop_pct=={STOP_CAP:+.0%} (STOP_CAP 폴백)? {'✅' if stop_cap else '❌'}\n")
+    # ── compute_metrics 공유 확인 (exit_logic에서 import, 중복정의 없음) ──
+    print("─"*60)
+    print("  compute_metrics 공유 확인 (exit_logic.py에서 import — poller.py와 동일 함수)")
+    import exit_logic
+    same_func = compute_metrics is exit_logic.compute_metrics
+    print(f"  {'✅' if same_func else '❌'} seller.compute_metrics is exit_logic.compute_metrics "
+          f"(중복 정의 아님)\n")
 
     # ── 포지션 사이징 테스트 (trader._calc_invest_amount 로직 검증) ──
     from trader import _calc_invest_amount as _ps, RISK_PER_TRADE, STOP_ATR_MULT as _smult, STOP_CAP_PCT

@@ -710,22 +710,6 @@ def main():
     print_result(result, ts)
     return result
 
-    # ── 일봉 데이터 검증 출력 (1위 종목) ────────────────────────
-    sample = result.iloc[0]
-    candles = sample.get('daily_candles', [])
-    print(f"\n[일봉 검증] {sample['name']} ({sample['iscd']}) — {len(candles)}개 (과거→최신 순)")
-    print(f"{'날짜':<12} {'종가':>8} {'고가':>8} {'저가':>8} {'거래량':>12} {'등락률':>7}")
-    print('-' * 58)
-    for c in candles:
-        chg = c.get('prdy_ctrt', float('nan'))
-        chg_str = f"{chg:+.2f}%" if chg == chg else '  N/A'
-        print(f"{c.get('stck_bsop_date',''):<12}"
-              f"{int(c.get('stck_clpr', 0) or 0):>8,}"
-              f"{int(c.get('stck_hgpr', 0) or 0):>8,}"
-              f"{int(c.get('stck_lwpr', 0) or 0):>8,}"
-              f"{int(c.get('acml_vol',  0) or 0):>12,}"
-              f"{chg_str:>7}")
-
 
 if __name__ == "__main__":
     main()

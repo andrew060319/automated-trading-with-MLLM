@@ -82,8 +82,11 @@ def _fetch_all_exits(code: str, dec_date: str, today: str) -> dict[int, tuple[st
     미도래(데이터 부족) holding_day는 결과에 포함되지 않음.
     """
     try:
+        # env_dv는 tr_id 분기에 실질 영향 없음(real/demo 동일 tr_id) — 실제 라우팅은
+        # ka.auth(svr='vps')로 설정된 인증 도메인을 따른다. 이 스크립트는 항상 VPS로
+        # 인증하므로(trader.py/seller.py/screener_vps.py와 동일 관례) "demo"로 명시.
         _, df2 = inquire_daily_itemchartprice(
-            env_dv                 = "real",
+            env_dv                 = "demo",
             fid_cond_mrkt_div_code = "J",
             fid_input_iscd         = code,
             fid_input_date_1       = _yyyymmdd(dec_date),
@@ -121,7 +124,7 @@ def _fetch_kosdaq_range(dec_date: str, today: str) -> tuple[float | None, dict[i
             fid_input_date_1       = dec_yyyymmdd,
             fid_input_date_2       = _yyyymmdd(today),
             fid_period_div_code    = "D",
-            env_dv                 = "real",
+            env_dv                 = "demo",   # trader.py와 동일 관례 (실질 라우팅 영향 없음, 표기 통일)
             max_depth              = 1,
         )
         if df2 is None or df2.empty or "stck_bsop_date" not in df2.columns:

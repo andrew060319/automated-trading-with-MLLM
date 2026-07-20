@@ -354,16 +354,20 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
         return []
 
     # ── 5. 선정: 중복 제외 + 테마 집중 제한 + 슬롯/일일 한도 ──────
-    max_buys     = min(remaining_slots, MAX_NEW_BUYS_PER_DAY)
+    #    선정에서 밀린 후보는 backfill_pool에 보존 — 실행 단계에서 스킵이 나면
+    #    이 풀에서 차순위를 끌어와 빈 자리를 채운다 (억지로 채우지는 않음).
+    max_buys      = min(remaining_slots, MAX_NEW_BUYS_PER_DAY)
     to_buy: list[dict] = []
     theme_counts: dict = {}
+    backfill_pool: list[dict] = []
     for d in candidates:
-        if len(to_buy) >= max_buys:
-            break
         code = str(d.get("code", ""))
         name = d.get("name", "")
         if code in holdings:
             logger.info("  건너뜀(이미 보유): %s %s", code, name)
+            continue
+        if len(to_buy) >= max_buys:
+            backfill_pool.append(d)
             continue
         # 테마 집중 제한: theme이 none/빈값이면 별도 종목 취급 (제한 없음)
         theme = str(d.get("theme") or "").strip().lower()
@@ -372,18 +376,51 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
             if cnt >= MAX_PER_THEME:
                 logger.info("  건너뜀(테마한도%d): %s %s — 테마 '%s' 이미 %d개",
                             MAX_PER_THEME, code, name, theme, cnt)
+                backfill_pool.append(d)
                 continue
             theme_counts[theme] = cnt + 1
         to_buy.append(d)
 
-    logger.info("최종 매수 선정: %d건 (슬롯:%d, 일일한도:%d, 테마=%s)",
+    logger.info("최종 매수 선정: %d건 (슬롯:%d, 일일한도:%d, 테마=%s, 백필후보:%d건)",
                 len(to_buy), remaining_slots, MAX_NEW_BUYS_PER_DAY,
-                {k: v for k, v in theme_counts.items()} if theme_counts else "없음")
+                {k: v for k, v in theme_counts.items()} if theme_counts else "없음",
+                len(backfill_pool))
 
-    # ── 5. 종목별 주문 실행 ──────────────────────────────────────────
+    # ── 6. 종목별 주문 실행 (갭·수량 등으로 스킵되면 차순위 후보로 백필) ──
     executed: list[dict] = []
+    backfill_codes: set[str] = set()   # 백필로 편입된 종목 코드 (로그·기록용)
+    queue: list[dict] = list(to_buy)
 
-    for d in to_buy:
+    def _handle_skip(skipped: dict) -> None:
+        """선정 종목이 실행 직전 스킵되면 테마 카운트를 반환하고 차순위 후보로 백필 시도.
+        백필 대상도 조건(score≥MIN_SCORE는 candidates 자체에서 이미 보장, 테마한도)을
+        만족해야 하며, 없으면 그냥 목표(max_buys)보다 적게 매수한다."""
+        s_code  = str(skipped.get("code", ""))
+        s_name  = skipped.get("name", "")
+        s_theme = str(skipped.get("theme") or "").strip().lower()
+        if s_theme and s_theme != "none":
+            theme_counts[s_theme] = max(0, theme_counts.get(s_theme, 0) - 1)
+
+        for i, cand in enumerate(backfill_pool):
+            cand_theme = str(cand.get("theme") or "").strip().lower()
+            if cand_theme and cand_theme != "none" and theme_counts.get(cand_theme, 0) >= MAX_PER_THEME:
+                continue   # 이 후보의 테마도 아직 한도 — 다음 후보 확인
+            backfill_pool.pop(i)
+            if cand_theme and cand_theme != "none":
+                theme_counts[cand_theme] = theme_counts.get(cand_theme, 0) + 1
+            cand_code = str(cand.get("code", ""))
+            backfill_codes.add(cand_code)
+            queue.append(cand)
+            logger.info("  백필: %s(%s) 스킵 → %s(%s) 대체 편입 (테마=%s)",
+                        s_code, s_name, cand_code, cand.get("name", ""), cand_theme or "없음")
+            return
+        logger.info("  백필 불가(대체 후보 없음): %s(%s) — 목표(%d건)보다 적게 매수",
+                    s_code, s_name, max_buys)
+
+    while queue:
+        if len(executed) >= max_buys:
+            break
+        d              = queue.pop(0)
         code           = str(d.get("code", ""))
         name           = d.get("name", "")
         price_decision = d.get("price_at_decision") or 0
@@ -391,6 +428,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
 
         if not price_decision or float(price_decision) <= 0:
             logger.warning("  %s %s: 현재가 없음 — 스킵", code, name)
+            _handle_skip(d)
             continue
 
         price_decision = float(price_decision)
@@ -403,6 +441,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
             atr_pct_val = float("nan")
         if _is_nan(atr_pct_val) or atr_pct_val <= 0:
             logger.warning("  %s %s: atr_pct 누락/이상값 — 스킵 (ATR 게이트 이상)", code, name)
+            _handle_skip(d)
             continue
 
         stop_pct_disp = min(STOP_ATR_MULT * atr_pct_val, STOP_CAP_PCT)   # 표시용
@@ -411,6 +450,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
         current_price = _fetch_current_price(code)
         if not current_price or current_price <= 0:
             logger.warning("  %s %s: 현재가 재조회 실패 — 스킵", code, name)
+            _handle_skip(d)
             continue
 
         gap        = (current_price - price_decision) / price_decision
@@ -433,6 +473,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
                 "주문결과":     "스킵",
                 "KIS응답메시지": "",
                 "사유":         gap_reason,
+                "백필":         code in backfill_codes,
                 "gap":          round(gap, 6),
                 "price_at_decision": price_decision,
                 "llm_score":          score,
@@ -441,6 +482,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
                 "llm_risk_flag":      d.get("risk_flag"),
                 "dry_run":            DRY_RUN,
             })
+            _handle_skip(d)
             continue
 
         price = current_price   # 이후 사이징·주문은 재조회한 현재가 기준
@@ -452,6 +494,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
         if qty < 1:
             logger.info("  %s %s: 계산 수량 0주 (투자금 %.0f원 / %.0f원) — 스킵",
                         code, name, invest_amt, price)
+            _handle_skip(d)
             continue
 
         # 잔고 초과 체크
@@ -463,14 +506,17 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
             qty = new_qty
             if qty < 1:
                 logger.info("  %s %s: 잔고 부족으로 1주도 불가 — 스킵", code, name)
+                _handle_skip(d)
                 continue
             order_amt = qty * price
 
+        is_backfill = code in backfill_codes
         logger.info(
             "%s 주문 예정 | %s(%s) | %d주 | 단가 %.0f원 | 투자금 %.0f원 | "
-            "atr_pct %.1f%% 손절폭 %.1f%%",
+            "atr_pct %.1f%% 손절폭 %.1f%%%s",
             mode_tag, name, code, qty, price, order_amt,
             atr_pct_val * 100, stop_pct_disp * 100,
+            " (백필)" if is_backfill else "",
         )
 
         # ── 주문 실행 (또는 dry-run) ──────────────────────────────
@@ -531,6 +577,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
             "주문결과":     result_status,
             "KIS응답메시지": result_msg,
             "사유":         None,
+            "백필":         is_backfill,
             # LLM 판단 참고
             "llm_score":          score,
             "llm_direction":      d.get("direction"),
@@ -542,7 +589,8 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
 
         executed.append(log_record)
 
-    logger.info("%s 완료 | 주문 %d건", mode_tag, len(executed))
+    logger.info("%s 완료 | 주문 %d건 (백필 %d건 포함)", mode_tag, len(executed),
+                sum(1 for o in executed if o.get("백필")))
     return executed
 
 
