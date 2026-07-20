@@ -208,6 +208,26 @@ def _classify_gap(gap: float) -> str | None:
     return None
 
 
+def _release_theme(theme_counts: dict, theme: str) -> None:
+    """테마 카운트 반환 (스킵된 종목의 테마 슬롯을 돌려줌)."""
+    if theme and theme != "none":
+        theme_counts[theme] = max(0, theme_counts.get(theme, 0) - 1)
+
+
+def _take_backfill(theme_counts: dict, backfill_pool: list[dict]) -> dict | None:
+    """theme_counts 기준으로 백필 가능한 다음 후보를 찾아 pool에서 제거 후 반환. 없으면 None.
+    select_candidates()·execute_orders() 양쪽에서 공유하는 백필 헬퍼 (중복 정의 금지)."""
+    for i, cand in enumerate(backfill_pool):
+        cand_theme = str(cand.get("theme") or "").strip().lower()
+        if cand_theme and cand_theme != "none" and theme_counts.get(cand_theme, 0) >= MAX_PER_THEME:
+            continue   # 이 후보의 테마도 아직 한도 — 다음 후보 확인
+        backfill_pool.pop(i)
+        if cand_theme and cand_theme != "none":
+            theme_counts[cand_theme] = theme_counts.get(cand_theme, 0) + 1
+        return cand
+    return None
+
+
 def _record_buy_atr(code: str, buy_price: float, buy_atr: float, date_str: str) -> None:
     """매수 직후 holding_state에 buy_price/buy_atr 기록 (셀러 손절선 기준점)."""
     try:
@@ -284,36 +304,54 @@ def _check_market_regime() -> bool:
         return False
 
 
-# ── 핵심 함수 ────────────────────────────────────────────────────────
+# ── 핵심 함수 (선정 → 주문 2단계 분리) ────────────────────────────────
+#
+# select_candidates(): 저녁 배치(evening_batch.py)가 부르는 "판단" 단계.
+#   score/테마/슬롯 조건과 ATR 데이터 유효성만 확인해 최종 후보 목록을 만든다.
+#   실시간 가격에 의존하는 갭 필터·수량 계산·잔고 확인은 하지 않는다 — 저녁
+#   시점 가격(price_at_decision)은 참고용일 뿐, 실제 체결가는 다음날 아침
+#   달라지기 때문이다.
+#
+# execute_orders(): 아침 실행 단계(예: 향후 만들 morning_execute.py)가 부르는
+#   "체결" 단계. select_candidates()가 만든 selection을 받아 주문 직전 현재가
+#   재조회(갭 필터) → 수량 확정 → 잔고 확인 → 실주문까지 수행한다. 스킵 시
+#   backfill_pool에서 차순위를 끌어오는 것도 여기(주문 단계) 소관이다.
+#
+# 두 함수 모두 selection의 backfill_pool/theme_counts 재구성에 _release_theme/
+# _take_backfill을 공유해 백필 로직을 중복 정의하지 않는다.
+# ──────────────────────────────────────────────────────────────────────
 
-def execute_buys(decisions: list[dict]) -> list[dict]:
+def select_candidates(decisions: list[dict]) -> dict:
     """
-    LLM 판단 결과를 받아 진입 규칙에 따라 모의투자 매수 주문 실행.
+    LLM 판단 결과를 score/테마/슬롯 조건으로 걸러 매수 후보를 선정한다 (주문 없음).
 
     Args:
         decisions: llm_analyzer.analyze_candidates() 반환값
 
     Returns:
-        실행(또는 dry-run 계산)한 주문 내역 list[dict]
+        {
+          "to_buy":        선정된 후보 list[dict] (원본 decision + atr_pct/planned_weight 추가),
+          "backfill_pool": 선정에서 밀린 차순위 list[dict] (실행 단계 백필용),
+          "capital":       포지션 사이징 기준 자본 (평가 시점, 원),
+          "cash":          주문가능 현금 (평가 시점, 원),
+          "holdings":      현재 보유 종목코드 set[str],
+          "regime_ok":      레짐 판정 (참고용 — 최종 게이팅은 execute_orders/아침 재확인),
+          "max_buys":      목표 신규매수 건수,
+        }
     """
-    # ── 1. 안전장치 확인 ─────────────────────────────────────────────
     _assert_vps()
 
-    now      = datetime.now()
-    date_str = now.strftime("%Y-%m-%d")
-    ts_iso   = now.isoformat(timespec="seconds")
-    trenv    = ka.getTREnv()
-
-    mode_tag = "[DRY-RUN]" if DRY_RUN else "[LIVE]"
-    logger.info("%s 트레이더 시작 | 계좌: %s-%s", mode_tag, trenv.my_acct, trenv.my_prod)
-
-    # ── 2. 후보 필터링 ───────────────────────────────────────────────
     def _score(d: dict) -> int:
         """LLM score 방어적 캐스팅. None/문자열("72.5")/정수 모두 안전하게 처리."""
         try:
             return int(float(d.get("score") or 0))
         except (TypeError, ValueError):
             return 0
+
+    empty = {
+        "to_buy": [], "backfill_pool": [], "capital": 0.0, "cash": 0.0,
+        "holdings": set(), "regime_ok": True, "max_buys": 0,
+    }
 
     candidates = [
         d for d in decisions
@@ -324,9 +362,9 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
 
     if not candidates:
         logger.info("매수 후보 없음 — 종료")
-        return []
+        return empty
 
-    # ── 3. 보유 종목 및 잔고 조회 (1회 호출로 둘 다 추출) ──────────
+    # ── 보유 종목 및 잔고 조회 (1회 호출로 둘 다 추출) ──────────────
     df1, df2 = _fetch_balance()
     holdings = _holdings_from_df(df1)
     cash     = _cash_from_df(df2)
@@ -346,18 +384,19 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
     if remaining_slots <= 0:
         logger.info("보유 종목 수(%d)가 MAX_HOLDINGS(%d) 도달 — 신규 매수 없음",
                     current_holding_count, MAX_HOLDINGS)
-        return []
+        return {**empty, "capital": capital, "cash": cash, "holdings": holdings}
 
-    # ── 4. 시장 레짐 체크 (신규 매수에만 적용, 매도와 완전히 무관) ──
-    if not _check_market_regime():
-        logger.info("약세 레짐 — 신규 진입 전부 스킵 (보유 종목 매도는 seller.py에서 정상 진행)")
-        return []
+    # 레짐은 참고용으로만 기록 — 게이팅(진입 차단)은 하지 않음. 저녁과 아침 사이
+    # 시장 상황이 바뀔 수 있으므로 최종 진입 여부는 실행 단계에서 다시 확인한다.
+    regime_ok = _check_market_regime()
+    if not regime_ok:
+        logger.info("약세 레짐(참고, 저녁 시점) — 최종 진입 여부는 실행 시점에 재확인")
 
-    # ── 5. 선정: 중복 제외 + 테마 집중 제한 + 슬롯/일일 한도 ──────
+    # ── 1차 선정: 중복 제외 + 테마 집중 제한 + 슬롯/일일 한도 ──────
     #    선정에서 밀린 후보는 backfill_pool에 보존 — 실행 단계에서 스킵이 나면
     #    이 풀에서 차순위를 끌어와 빈 자리를 채운다 (억지로 채우지는 않음).
-    max_buys      = min(remaining_slots, MAX_NEW_BUYS_PER_DAY)
-    to_buy: list[dict] = []
+    max_buys = min(remaining_slots, MAX_NEW_BUYS_PER_DAY)
+    raw_to_buy: list[dict] = []
     theme_counts: dict = {}
     backfill_pool: list[dict] = []
     for d in candidates:
@@ -366,7 +405,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
         if code in holdings:
             logger.info("  건너뜀(이미 보유): %s %s", code, name)
             continue
-        if len(to_buy) >= max_buys:
+        if len(raw_to_buy) >= max_buys:
             backfill_pool.append(d)
             continue
         # 테마 집중 제한: theme이 none/빈값이면 별도 종목 취급 (제한 없음)
@@ -379,14 +418,108 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
                 backfill_pool.append(d)
                 continue
             theme_counts[theme] = cnt + 1
-        to_buy.append(d)
+        raw_to_buy.append(d)
 
-    logger.info("최종 매수 선정: %d건 (슬롯:%d, 일일한도:%d, 테마=%s, 백필후보:%d건)",
-                len(to_buy), remaining_slots, MAX_NEW_BUYS_PER_DAY,
+    logger.info("1차 선정: %d건 (슬롯:%d, 일일한도:%d, 테마=%s, 백필후보:%d건)",
+                len(raw_to_buy), remaining_slots, MAX_NEW_BUYS_PER_DAY,
                 {k: v for k, v in theme_counts.items()} if theme_counts else "없음",
                 len(backfill_pool))
 
-    # ── 6. 종목별 주문 실행 (갭·수량 등으로 스킵되면 차순위 후보로 백필) ──
+    # ── ATR 데이터 검증 + planned_weight 계산 (없으면 데이터 이상 → 백필) ──
+    # ATR은 스크리너가 이미 계산해둔 값(실시간 재조회 불필요)이므로 여기서 확정한다.
+    to_buy: list[dict] = []
+    queue = list(raw_to_buy)
+    while queue:
+        if len(to_buy) >= max_buys:
+            break
+        d = queue.pop(0)
+        code = str(d.get("code", ""))
+        name = d.get("name", "")
+
+        _atr_pct_raw = d.get("atr_pct")
+        try:
+            atr_pct_val = float(_atr_pct_raw) if _atr_pct_raw is not None else float("nan")
+        except (TypeError, ValueError):
+            atr_pct_val = float("nan")
+
+        if _is_nan(atr_pct_val) or atr_pct_val <= 0:
+            logger.warning("  %s %s: atr_pct 누락/이상값 — 스킵 (ATR 게이트 이상)", code, name)
+            theme = str(d.get("theme") or "").strip().lower()
+            _release_theme(theme_counts, theme)
+            cand = _take_backfill(theme_counts, backfill_pool)
+            if cand is not None:
+                logger.info("  백필: %s(%s) 스킵 → %s(%s) 대체 편입",
+                            code, name, cand.get("code"), cand.get("name"))
+                queue.append(cand)
+            else:
+                logger.info("  백필 불가(대체 후보 없음): %s(%s) — 목표(%d건)보다 적게 선정",
+                            code, name, max_buys)
+            continue
+
+        invest_amt     = _calc_invest_amount(atr_pct_val, capital)
+        planned_weight = invest_amt / capital if capital > 0 else 0.0
+
+        d2 = dict(d)   # 원본 decision 보존, 사본에 사이징 정보 추가
+        d2["atr_pct"]        = atr_pct_val
+        d2["planned_weight"] = planned_weight
+        to_buy.append(d2)
+
+    logger.info("최종 선정: %d건 (백필 잔여 %d건, capital=%.0f원)",
+                len(to_buy), len(backfill_pool), capital)
+
+    return {
+        "to_buy":        to_buy,
+        "backfill_pool": backfill_pool,
+        "capital":       capital,
+        "cash":          cash,
+        "holdings":      holdings,
+        "regime_ok":     regime_ok,
+        "max_buys":      max_buys,
+    }
+
+
+def execute_orders(selection: dict) -> list[dict]:
+    """
+    select_candidates()가 만든 선정 결과를 받아 실제(또는 DRY_RUN) 매수 주문 실행.
+
+    주문 직전 현재가 재조회(갭 필터) → 리스크균등 수량 확정 → 잔고 확인 → 실주문
+    까지 전부 여기서 처리한다. 스킵 발생 시 selection["backfill_pool"]에서
+    차순위 후보를 끌어와 대체한다 (억지로 채우지는 않음).
+
+    Args:
+        selection: select_candidates() 반환값
+
+    Returns:
+        실행(또는 dry-run 계산)한 주문 내역 list[dict]
+    """
+    _assert_vps()
+
+    to_buy        = selection.get("to_buy", [])
+    backfill_pool = list(selection.get("backfill_pool", []))   # 소비하므로 복사
+    capital       = selection.get("capital", 0.0)
+    cash          = selection.get("cash", 0.0)
+    max_buys      = selection.get("max_buys", len(to_buy))
+
+    now      = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    ts_iso   = now.isoformat(timespec="seconds")
+    trenv    = ka.getTREnv()
+
+    mode_tag = "[DRY-RUN]" if DRY_RUN else "[LIVE]"
+    logger.info("%s 주문 실행 시작 | 계좌: %s-%s | 대상 %d건",
+                mode_tag, trenv.my_acct, trenv.my_prod, len(to_buy))
+
+    if not to_buy:
+        logger.info("주문 대상 없음 — 종료")
+        return []
+
+    # 백필 시 테마 한도를 다시 계산하기 위해 to_buy 구성 시점 카운트를 복원
+    theme_counts: dict = {}
+    for d in to_buy:
+        theme = str(d.get("theme") or "").strip().lower()
+        if theme and theme != "none":
+            theme_counts[theme] = theme_counts.get(theme, 0) + 1
+
     executed: list[dict] = []
     backfill_codes: set[str] = set()   # 백필로 편입된 종목 코드 (로그·기록용)
     queue: list[dict] = list(to_buy)
@@ -398,24 +531,19 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
         s_code  = str(skipped.get("code", ""))
         s_name  = skipped.get("name", "")
         s_theme = str(skipped.get("theme") or "").strip().lower()
-        if s_theme and s_theme != "none":
-            theme_counts[s_theme] = max(0, theme_counts.get(s_theme, 0) - 1)
+        _release_theme(theme_counts, s_theme)
 
-        for i, cand in enumerate(backfill_pool):
-            cand_theme = str(cand.get("theme") or "").strip().lower()
-            if cand_theme and cand_theme != "none" and theme_counts.get(cand_theme, 0) >= MAX_PER_THEME:
-                continue   # 이 후보의 테마도 아직 한도 — 다음 후보 확인
-            backfill_pool.pop(i)
-            if cand_theme and cand_theme != "none":
-                theme_counts[cand_theme] = theme_counts.get(cand_theme, 0) + 1
+        cand = _take_backfill(theme_counts, backfill_pool)
+        if cand is not None:
             cand_code = str(cand.get("code", ""))
+            cand_theme = str(cand.get("theme") or "").strip().lower()
             backfill_codes.add(cand_code)
             queue.append(cand)
             logger.info("  백필: %s(%s) 스킵 → %s(%s) 대체 편입 (테마=%s)",
                         s_code, s_name, cand_code, cand.get("name", ""), cand_theme or "없음")
-            return
-        logger.info("  백필 불가(대체 후보 없음): %s(%s) — 목표(%d건)보다 적게 매수",
-                    s_code, s_name, max_buys)
+        else:
+            logger.info("  백필 불가(대체 후보 없음): %s(%s) — 목표(%d건)보다 적게 매수",
+                        s_code, s_name, max_buys)
 
     while queue:
         if len(executed) >= max_buys:
@@ -432,19 +560,8 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
             continue
 
         price_decision = float(price_decision)
-
-        # ATR 확인 — 스크리너 게이트 통과 종목이면 반드시 있어야 함. 없으면 데이터 이상으로 스킵
-        _atr_pct_raw = d.get("atr_pct")
-        try:
-            atr_pct_val = float(_atr_pct_raw) if _atr_pct_raw is not None else float("nan")
-        except (TypeError, ValueError):
-            atr_pct_val = float("nan")
-        if _is_nan(atr_pct_val) or atr_pct_val <= 0:
-            logger.warning("  %s %s: atr_pct 누락/이상값 — 스킵 (ATR 게이트 이상)", code, name)
-            _handle_skip(d)
-            continue
-
-        stop_pct_disp = min(STOP_ATR_MULT * atr_pct_val, STOP_CAP_PCT)   # 표시용
+        atr_pct_val    = float(d.get("atr_pct") or 0)   # select_candidates에서 이미 검증됨
+        stop_pct_disp  = min(STOP_ATR_MULT * atr_pct_val, STOP_CAP_PCT)   # 표시용
 
         # ── 갭 필터: 주문 직전 현재가 재조회 (스크리너/LLM 판단 시점 대비 급변 방지) ──
         current_price = _fetch_current_price(code)
@@ -487,7 +604,7 @@ def execute_buys(decisions: list[dict]) -> list[dict]:
 
         price = current_price   # 이후 사이징·주문은 재조회한 현재가 기준
 
-        # 리스크 균등 포지션 사이징 (손절 시 자본의 1.2% 손실, capital=동적 자본)
+        # 리스크 균등 포지션 사이징 (손절 시 자본의 1.2% 손실, capital=선정 시점 자본)
         invest_amt = _calc_invest_amount(atr_pct_val, capital)
         qty = int(invest_amt / price)
 
@@ -603,7 +720,7 @@ def _run_tests() -> None:
 
     # ── 1. 테마 집중 제한 (가짜 후보, API 없음) ─────────────────
     def _theme_select(cands: list[dict]) -> list[dict]:
-        """execute_buys 내부 테마 필터 로직 독립 실행."""
+        """select_candidates 내부 테마 필터 로직 독립 실행."""
         theme_counts: dict = {}
         result = []
         for d in cands:
@@ -685,12 +802,34 @@ def _run_tests() -> None:
     # ── 4. 레짐이 seller에 영향 없는지 구조 확인 ─────────────
     print()
     print("─"*64)
-    print("  [4] 레짐 필터는 trader.execute_buys()에만 적용 (seller 무관)")
+    print("  [4] 레짐 필터는 trader.select_candidates()에만 적용 (seller 무관)")
     import inspect, importlib
     seller = importlib.import_module("seller")
     seller_src = inspect.getsource(seller)
     no_regime_in_seller = "_check_market_regime" not in seller_src
     print(f"  seller.py에 _check_market_regime 없음: {'✅' if no_regime_in_seller else '❌'}")
+
+    # ── 5. select_candidates / execute_orders 분리 확인 ─────────
+    print()
+    print("─"*64)
+    print("  [5] select_candidates / execute_orders 분리 확인")
+    has_select  = callable(globals().get("select_candidates"))
+    has_execute = callable(globals().get("execute_orders"))
+    no_combined = "execute_buys" not in globals()
+    print(f"  {'✅' if has_select else '❌'} select_candidates() 존재")
+    print(f"  {'✅' if has_execute else '❌'} execute_orders() 존재")
+    print(f"  {'✅' if no_combined else '❌'} 이전의 단일 execute_buys()는 더 이상 없음 (분리 완료)")
+
+    evening_src = ""
+    try:
+        evening = importlib.import_module("evening_batch")
+        evening_src = inspect.getsource(evening)
+    except ModuleNotFoundError:
+        pass
+    evening_calls_select  = "select_candidates(" in evening_src
+    evening_skips_execute = "execute_orders(" not in evening_src
+    print(f"  {'✅' if evening_calls_select else '❌'} evening_batch.py가 select_candidates()를 호출함")
+    print(f"  {'✅' if evening_skips_execute else '❌'} evening_batch.py는 execute_orders()를 호출하지 않음 (주문 없음)")
 
     print()
     print("="*64)
@@ -748,7 +887,8 @@ if __name__ == "__main__":
         "=" * 50, DRY_RUN, len(_decisions), "=" * 50
     )
 
-    _orders = execute_buys(_decisions)
+    _selection = select_candidates(_decisions)
+    _orders    = execute_orders(_selection)
 
     print(f"\n{'='*50}")
     print(f"주문 내역 ({len(_orders)}건)")

@@ -244,7 +244,9 @@ def run_cycle(gap_check: bool = False) -> list[dict]:
             rec = _execute_sell(p, exit_line, eval_price, buy_price, buy_atr,
                                 reason, ts_iso, date_str)
             executed.append(rec)
-            state.pop(code, None)   # 매도 완료 → holding_state 에서 제거
+            if rec.get("주문결과") == "성공":
+                state.pop(code, None)   # 실제 매도 성공한 경우만 holding_state 에서 제거
+                                        # (DRY_RUN이면 실제 매도가 없었으므로 고점 추적 보존)
 
     save_holding_state(state)
 

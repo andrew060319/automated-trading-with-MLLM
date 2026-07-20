@@ -5,11 +5,13 @@ description = "korea investment open api sample codes"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "anthropic>=0.112.0",
     "beautifulsoup4>=4.15.0",
     "pandas>=2.3.1",
     "pycryptodome>=3.23.0",
     "pyqt6>=6.9.1",
     "pyside6>=6.9.1",
+    "python-dotenv>=1.2.2",
     "pyyaml>=6.0.2",
     "requests>=2.32.4",
     "websockets>=15.0.1",

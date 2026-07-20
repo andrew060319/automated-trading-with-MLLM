@@ -158,6 +158,11 @@ KIS/
 .kis_token*.json
 kis_devlp.yaml
 
+# ===== 주문 로그 (계좌 정보 포함, 민감) =====
+examples_user/domestic_stock/logs/orders/
+examples_user/domestic_stock/logs/sells/
+examples_user/domestic_stock/logs/positions/
+
 # ===== Lean workspace =====
 .lean-workspace/
 

@@ -23,8 +23,8 @@ load_dotenv(Path(__file__).parent / ".env")  # 이 파일 옆 .env 고정 로드
 logger = logging.getLogger(__name__)
 
 # ── 설정 ─────────────────────────────────────────────────────────────
-MODEL          = "claude-sonnet-4-6"
-MAX_TOKENS     = 16384
+MODEL          = "claude-sonnet-5"
+MAX_TOKENS     = 32768 
 PROMPT_VERSION = "v1"    # SYSTEM_PROMPT 수정 시 올림
 NEWS_MAX_ITEMS = 5       # 종목당 뉴스 최대 전달 건수
 

@@ -72,7 +72,7 @@ ORDER_TYPE           = "01"     # "01": 시장가, "00": 지정가
 API_DELAY            = 1.0      # API 호출 간 딜레이 (초, rate limit 대응)
 
 # ── LLM (기간초과 판단) ───────────────────────────────────────────────
-LLM_MODEL            = "claude-sonnet-4-6"
+LLM_MODEL            = "claude-sonnet-5"
 LLM_MAX_TOKENS       = 8192
 
 # ── 상태/로그 경로 ───────────────────────────────────────────────────
@@ -497,14 +497,19 @@ def execute_sell(position: dict, metrics: dict, reason: str,
 
 # ── 메인 흐름 ────────────────────────────────────────────────────────
 
-def run_seller() -> list[dict]:
-    """보유 종목 점검 → 매도 판정 → (DRY_RUN 아니면) 매도 실행."""
+def judge_sells() -> list[tuple[dict, dict, str]]:
+    """보유 종목의 매도 판단만 수행 (기간하드캡·기간초과 LLM). 실제 주문은 내지 않는다.
+
+    evening_batch.py가 이 함수만 불러 pending_orders.json의 sell 목록을 만든다.
+    run_seller()는 이 함수의 결과를 받아 execute_sell()로 실제 실행까지 이어간다.
+    손절·트레일링은 여기서 다루지 않는다 (poller.py 전담).
+
+    Returns:
+        (position, metrics, reason) 튜플 리스트 — 매도 확정된 종목들.
+    """
     _assert_vps()
     now      = datetime.now()
     date_str = now.strftime("%Y-%m-%d")
-    ts_iso   = now.isoformat(timespec="seconds")
-    mode_tag = "[DRY-RUN]" if DRY_RUN else "[LIVE]"
-    logger.info("%s 셀러 시작 | %s", mode_tag, ts_iso)
 
     # 1. 보유 종목 조회
     positions = get_positions()
@@ -593,15 +598,27 @@ def run_seller() -> list[dict]:
                 logger.info("  LLM 보유 유지: %s %s — %s",
                             code, it["position"]["name"], j.get("reason", ""))
 
-    # 6. 매도 실행
+    # 6. 상태 저장 (이번 실행 관측 반영 — 판단 여부와 무관하게 항상 저장)
+    save_holding_state(state)
+    return confirmed_sells
+
+
+def run_seller() -> list[dict]:
+    """보유 종목 매도 판단(judge_sells) → (DRY_RUN 아니면) 매도 실행."""
+    now      = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    ts_iso   = now.isoformat(timespec="seconds")
+    mode_tag = "[DRY-RUN]" if DRY_RUN else "[LIVE]"
+    logger.info("%s 셀러 시작 | %s", mode_tag, ts_iso)
+
+    confirmed_sells = judge_sells()
+
     executed: list[dict] = []
     if not confirmed_sells:
         logger.info("%s 매도 대상 없음 — 종료", mode_tag)
     for p, metrics, reason in confirmed_sells:
         executed.append(execute_sell(p, metrics, reason, ts_iso, date_str))
 
-    # 7. 상태 저장 (이번 실행 관측 반영)
-    save_holding_state(state)
     logger.info("%s 셀러 완료 | 매도 %d건 (DRY_RUN=%s)", mode_tag, len(executed), DRY_RUN)
     return executed
 
