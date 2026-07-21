@@ -342,7 +342,8 @@ def fetch_supply_data(iscd: str, date_str: str) -> tuple:
                           OPSQ2001(TIME LIMIT) 등 장중 미제공 케이스 포함
     """
     try:
-        df1, _ = investor_trade_by_stock_daily(
+        # output1: 당일 시세 요약(수급 컬럼 없음) / output2: 일자별 투자자매매동향 (수급 컬럼 여기 있음)
+        _, df2 = investor_trade_by_stock_daily(
             fid_cond_mrkt_div_code="J",
             fid_input_iscd=iscd,
             fid_input_date_1=date_str,
@@ -350,19 +351,19 @@ def fetch_supply_data(iscd: str, date_str: str) -> tuple:
             fid_etc_cls_code="",
             max_depth=1,
         )
-        if df1 is None or df1.empty:
+        if df2 is None or df2.empty:
             return 0.0, 0.0, False
         # 필수 수급 컬럼 없으면 비거래일/잘못된 응답 → 중립 처리
-        if 'frgn_ntby_qty' not in df1.columns or 'orgn_ntby_qty' not in df1.columns:
+        if 'frgn_ntby_qty' not in df2.columns or 'orgn_ntby_qty' not in df2.columns:
             logger.warning("수급 컬럼 없음 (%s) — 비거래일 응답으로 추정, 중립 처리 (컬럼: %s)",
-                           iscd, list(df1.columns))
+                           iscd, list(df2.columns))
             return 0.0, 0.0, False
-        df1 = df1.copy()
-        if 'stck_bsop_date' in df1.columns:
-            df1 = df1.sort_values('stck_bsop_date', ascending=False)
-        df1 = df1.head(SUPPLY_DAYS)
-        frgn = pd.to_numeric(df1['frgn_ntby_qty'], errors='coerce').fillna(0).sum()
-        inst = pd.to_numeric(df1['orgn_ntby_qty'],  errors='coerce').fillna(0).sum()
+        df2 = df2.copy()
+        if 'stck_bsop_date' in df2.columns:
+            df2 = df2.sort_values('stck_bsop_date', ascending=False)
+        df2 = df2.head(SUPPLY_DAYS)
+        frgn = pd.to_numeric(df2['frgn_ntby_qty'], errors='coerce').fillna(0).sum()
+        inst = pd.to_numeric(df2['orgn_ntby_qty'],  errors='coerce').fillna(0).sum()
         return float(frgn), float(inst), True
     except Exception as e:
         logger.warning("수급 조회 오류 (%s): %s", iscd, e)
