@@ -175,12 +175,22 @@ def _execute_sell(position: dict, exit_line: float, eval_price: float, buy_price
 
 # ── 폴링 사이클 (핵심 로직) ───────────────────────────────────────────
 
-def run_cycle(gap_check: bool = False) -> list[dict]:
+def run_cycle(gap_check: bool = False, sold_codes: set[str] | None = None) -> list[dict]:
     """1회 폴링 사이클: 보유 조회 → 고점 갱신 → exit_line 판정 → (필요시) 매도.
 
     gap_check=True 이면 개장 직후 구간으로 간주해, 시가가 exit_line 아래로
     열린 종목은 재량 없이 시가로 즉시 매도한다.
+
+    sold_codes: 이번 프로세스 세션(하루 장중) 동안 이미 매도 주문을 낸 code 집합.
+        run_poller()가 만들어 매 사이클 그대로 넘긴다(파일로 영속화하지 않음 — 날짜가
+        바뀌면 새 프로세스가 새 집합으로 시작). 시장가 주문이 5분 내 미체결이거나
+        잔고 API 반영이 늦으면 다음 사이클 positions에 같은 종목이 그대로 남아
+        재주문될 수 있는데, 이 집합에 있으면 판정 결과와 무관하게 _execute_sell을
+        다시 호출하지 않는다. None이면 이번 호출 한정 빈 집합으로 동작(세션 간
+        추적 없음 — 직접 호출/테스트용).
     """
+    if sold_codes is None:
+        sold_codes = set()
     _assert_vps()
     now      = datetime.now()
     date_str = now.strftime("%Y-%m-%d")
@@ -205,7 +215,11 @@ def run_cycle(gap_check: bool = False) -> list[dict]:
 
     # 고점 갱신 — seller.py의 update_holding_state() 그대로 재사용
     # (매수일 당일 일봉 고가는 이미 제외됨: 매수 전 시간대 오염 방지)
-    state = update_holding_state(state, positions, atr_by_code, date_str, candles_by_code)
+    # prune=False: poller의 positions 스냅샷은 morning_execute가 방금 기록한 신규
+    # 매수 엔트리보다 뒤처질 수 있으므로, positions에 없다는 이유로 지우지 않는다
+    # (확정 매도로 인한 제거는 아래 state.pop(code)에서 별도로 처리).
+    state = update_holding_state(state, positions, atr_by_code, date_str, candles_by_code,
+                                  prune=False)
 
     executed: list[dict] = []
     summary: list[str] = []
@@ -240,13 +254,22 @@ def run_cycle(gap_check: bool = False) -> list[dict]:
         )
 
         if eval_price <= exit_line:
-            reason = ("트레일링익절" if trailing else "손절") + ("-갭" if gap_flag else "")
-            rec = _execute_sell(p, exit_line, eval_price, buy_price, buy_atr,
-                                reason, ts_iso, date_str)
-            executed.append(rec)
-            if rec.get("주문결과") == "성공":
-                state.pop(code, None)   # 실제 매도 성공한 경우만 holding_state 에서 제거
-                                        # (DRY_RUN이면 실제 매도가 없었으므로 고점 추적 보존)
+            if code in sold_codes:
+                logger.info("  %s %s: 이번 세션에 이미 매도 시도함 — 재주문 스킵 "
+                            "(잔고/체결 반영 대기 중일 수 있음)", code, p["name"])
+            else:
+                reason = ("트레일링익절" if trailing else "손절") + ("-갭" if gap_flag else "")
+                rec = _execute_sell(p, exit_line, eval_price, buy_price, buy_atr,
+                                    reason, ts_iso, date_str)
+                executed.append(rec)
+                # 결과와 무관하게 추가: 성공이면 재주문 불필요, 실패/오류여도 같은
+                # 사이클 타이밍 문제로 계속 재발사하는 것보다 그날은 멈추는 게 안전
+                # (진짜 미체결이면 다음날 seller/poller가 다시 잡는다). DRY_RUN도 동일 —
+                # 체결 개념이 없어 매 사이클 반복 매도로 로그가 찍히는 것을 막는다.
+                sold_codes.add(code)
+                if rec.get("주문결과") == "성공":
+                    state.pop(code, None)   # 실제 매도 성공한 경우만 holding_state 에서 제거
+                                            # (DRY_RUN이면 실제 매도가 없었으므로 고점 추적 보존)
 
     save_holding_state(state)
 
@@ -266,6 +289,10 @@ def run_poller() -> None:
     mode_tag = "[DRY-RUN]" if DRY_RUN else "[LIVE]"
     logger.info("%s 폴러 시작 | POLL_INTERVAL=%d초", mode_tag, POLL_INTERVAL)
 
+    # 이번 프로세스 세션(하루 장중) 동안 매도 주문을 이미 낸 code — 파일로
+    # 영속화하지 않는다. 날짜가 바뀌면(폴러 재시작) 새 프로세스가 새 집합으로 시작.
+    sold_codes: set[str] = set()
+
     while True:
         now = datetime.now()
 
@@ -283,7 +310,7 @@ def run_poller() -> None:
 
         gap_check = _is_gap_window(now)
         try:
-            run_cycle(gap_check=gap_check)
+            run_cycle(gap_check=gap_check, sold_codes=sold_codes)
         except Exception as e:
             logger.error("사이클 오류 — 감시 계속: %s", e)
 
@@ -334,6 +361,7 @@ def _run_tests() -> None:
                         "avg_price": 10000, "current_price": 10000}],
             atr_by_code={"X001": 500}, today_str="2026-07-20",
             candles_by_code={"X001": candles},
+            prune=False,   # run_cycle()과 동일하게 prune=False로 호출
         )
     high = state["X001"]["high_price"]
     ok_bugfix = high == 10000
@@ -353,6 +381,7 @@ def _run_tests() -> None:
                     "avg_price": 10000, "current_price": 11200}],
         atr_by_code={"X001": 500}, today_str="2026-07-21",
         candles_by_code={"X001": candles2},
+        prune=False,   # run_cycle()과 동일하게 prune=False로 호출
     )
     high2 = state2["X001"]["high_price"]
     ok_nextday = high2 == 11700
@@ -395,6 +424,53 @@ def _run_tests() -> None:
         print(f"  {'✅' if m_ok and g_ok else '❌'} {label}: "
               f"장중={_is_market_hours(dt)}(기대{expect_market})  "
               f"갭구간={_is_gap_window(dt)}(기대{expect_gap})")
+
+    print()
+
+    # ── [5] 세션 내 동일 종목 중복 매도 방지 (sold_codes) ──────────────
+    print("─"*60)
+    print("  [5] 세션 내 동일 종목 중복 매도 방지 (run_cycle sold_codes, API 없음)")
+
+    _fake_position = {"code": "X001", "name": "테스트X", "qty": 10,
+                       "avg_price": 10000, "current_price": 9000}   # 손절선 이탈 유도
+    _fake_state = {"X001": {"high_price": 10000, "buy_date": "2026-07-20",
+                            "buy_price": 10000, "buy_atr": 400}}
+
+    _sell_calls = {"n": 0}
+
+    def _fake_execute_sell(*args, **kwargs):
+        _sell_calls["n"] += 1
+        return {"주문결과": "dry-run", "code": "X001"}
+
+    _orig = {
+        name: globals()[name]
+        for name in ("_assert_vps", "get_positions", "load_holding_state",
+                     "fetch_candles", "save_holding_state", "_execute_sell")
+    }
+    globals()["_assert_vps"]        = lambda: None
+    globals()["get_positions"]      = lambda: [dict(_fake_position)]
+    globals()["load_holding_state"] = lambda: {k: dict(v) for k, v in _fake_state.items()}
+    globals()["fetch_candles"]      = lambda code: pd.DataFrame()
+    globals()["save_holding_state"] = lambda state: None
+    globals()["_execute_sell"]      = _fake_execute_sell
+    try:
+        _sold_codes: set[str] = set()
+
+        run_cycle(gap_check=False, sold_codes=_sold_codes)
+        ok_first_sell  = _sell_calls["n"] == 1
+        ok_added       = "X001" in _sold_codes
+        print(f"  {'✅' if ok_first_sell else '❌'} 1회차: 손절선 이탈 종목 → _execute_sell 호출 "
+              f"(호출횟수={_sell_calls['n']}, 기대 1)")
+        print(f"  {'✅' if ok_added else '❌'} 1회차 후: code가 sold_codes에 추가됨 "
+              f"(sold_codes={_sold_codes})")
+
+        run_cycle(gap_check=False, sold_codes=_sold_codes)
+        ok_skipped = _sell_calls["n"] == 1   # 2회차에도 여전히 손절선 이탈이지만 재호출 안 됨
+        print(f"  {'✅' if ok_skipped else '❌'} 2회차: 같은 code가 sold_codes에 있음 → "
+              f"_execute_sell 재호출 안 됨 (누적 호출횟수={_sell_calls['n']}, 기대 1)")
+    finally:
+        for name, fn in _orig.items():
+            globals()[name] = fn
 
     print()
     print("="*72)

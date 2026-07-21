@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import time
 from datetime import datetime
@@ -235,10 +236,19 @@ def load_holding_state() -> dict:
 
 
 def save_holding_state(state: dict) -> None:
-    """holding_state.json 저장."""
+    """holding_state.json 저장 (원자적 쓰기).
+
+    같은 디렉터리에 임시파일로 먼저 쓰고 os.replace()로 교체한다(POSIX atomic
+    rename). seller/poller/trader가 각자 다른 시점에 이 파일을 쓰므로, 두 프로세스가
+    겹쳐 저장해도 파일이 반쯤 쓰인 상태(찢김)로 남지 않고 최악이라도
+    last-write-wins(온전한 한 버전이 이김)가 된다. 파일락은 쓰지 않는다 — API 호출을
+    가로지르는 락은 poller의 종일 감시(09:00 갭 구간 포함)를 블로킹할 수 있어서다.
+    """
     _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with _STATE_PATH.open("w", encoding="utf-8") as f:
+    tmp_path = _STATE_PATH.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, _STATE_PATH)
 
 
 def _lookup_buy_date(code: str) -> str | None:
@@ -268,7 +278,8 @@ def _lookup_buy_date(code: str) -> str | None:
 
 def update_holding_state(state: dict, positions: list[dict],
                          atr_by_code: dict, today_str: str,
-                         candles_by_code: dict | None = None) -> dict:
+                         candles_by_code: dict | None = None,
+                         prune: bool = True) -> dict:
     """보유 종목별 최고가·매수일·매수가·매수시ATR 갱신.
 
     - 신규 종목: 매수일(주문로그→없으면 오늘), 매수가=현재평단, 매수시ATR=현재ATR(근사),
@@ -276,7 +287,15 @@ def update_holding_state(state: dict, positions: list[dict],
     - 기존 종목: max(기존최고가, 현재가, 매수일 다음날이후 일봉고가) 로 최고가 갱신.
     - 매수일 당일 일봉 고가는 반영하지 않음 — 매수 전 시간대(아침 급등 등)의 고점까지
       "보유 중 최고가"로 잡히면 눌림목 매수 직후 트레일링이 오발동하기 때문.
-    - 보유에서 빠진 종목(매도 완료 등)은 상태에서 제거.
+
+    Args:
+        prune: True(기본)면 positions에 없는 종목을 상태에서 제거한다(스테일 엔트리
+            청소 — judge_sells()가 하루 1회 도는 권위 있는 정리 패스이므로 여기선 유지).
+            False면 기존 엔트리를 전부 보존하고 positions에 있는 종목만 갱신·신규등록한다
+            (positions에 없는 code는 건드리지 않음). poller.py는 자신의 positions
+            스냅샷이 매수 직후 다른 프로세스(morning_execute)가 막 기록한 엔트리보다
+            뒤처질 수 있으므로 False를 넘겨 그 엔트리를 지우지 않는다. 매도 성공 시
+            state.pop(code)로 빼는 별도 로직은 이와 무관하게 그대로 동작한다.
     """
     def _daily_high_since(code: str, buy_date: str) -> float:
         """매수일(YYYY-MM-DD) 다음날부터의 일봉 stck_hgpr 최대값. 데이터 없으면 0.0.
@@ -294,8 +313,11 @@ def update_holding_state(state: dict, positions: list[dict],
         highs = pd.to_numeric(df_c.loc[mask, "stck_hgpr"], errors="coerce").dropna()
         return float(highs.max()) if not highs.empty else 0.0
 
-    held_codes = {p["code"] for p in positions}
-    new_state = {c: v for c, v in state.items() if c in held_codes}
+    if prune:
+        held_codes = {p["code"] for p in positions}
+        new_state = {c: v for c, v in state.items() if c in held_codes}
+    else:
+        new_state = dict(state)
 
     for p in positions:
         code = p["code"]
@@ -695,6 +717,54 @@ def _run_tests() -> None:
               f"손절손실={_loss:,.0f}원 ({_loss/capital*100:.2f}%)  "
               f"{'[15%캡]' if _capped else ''}")
     print()
+
+    # ── update_holding_state prune 파라미터 (동시쓰기 clobber 방지) ──
+    print("─"*60)
+    print("  update_holding_state prune 파라미터 (holding_state.json 동시쓰기 보호)")
+    _stale_state = {
+        "005930": {"high_price": 60000, "buy_date": "2026-07-20",
+                   "buy_price": 58000, "buy_atr": 1000},   # positions엔 없음(다른 프로세스가 방금 기록)
+        "086790": {"high_price": 133000, "buy_date": "2026-07-21",
+                   "buy_price": 130000, "buy_atr": 2000},  # positions에 있음 → 갱신 대상
+    }
+    _positions_now = [{"code": "086790", "name": "하나금융지주", "qty": 10,
+                        "avg_price": 130000, "current_price": 134000}]
+
+    _res_prune_false = update_holding_state(
+        dict(_stale_state), _positions_now, {"086790": 2000}, "2026-07-21",
+        candles_by_code={}, prune=False,
+    )
+    ok_keep = "005930" in _res_prune_false
+    print(f"  {'✅' if ok_keep else '❌'} prune=False: positions에 없는 종목(005930) 엔트리 보존됨 "
+          f"(다른 프로세스가 방금 기록한 신규매수를 clobber하지 않음)")
+
+    _res_prune_true = update_holding_state(
+        dict(_stale_state), _positions_now, {"086790": 2000}, "2026-07-21",
+        candles_by_code={}, prune=True,
+    )
+    ok_prune = "005930" not in _res_prune_true
+    print(f"  {'✅' if ok_prune else '❌'} prune=True(기본): positions에 없는 종목(005930) "
+          f"제거됨 (judge_sells()의 권위 있는 정리 패스)\n")
+
+    # ── save_holding_state 원자적 쓰기 (임시파일 잔존 없음) ──
+    print("─"*60)
+    print("  save_holding_state 원자적 쓰기 (os.replace, 임시파일 잔존 확인)")
+    import inspect as _inspect
+    _src = _inspect.getsource(save_holding_state)
+    uses_replace = "os.replace(" in _src
+    print(f"  {'✅' if uses_replace else '❌'} os.replace() 기반 원자적 쓰기 사용")
+
+    _tmp_test_path = _STATE_PATH.with_suffix(".json.tmp")
+    _orig_state_path = _STATE_PATH
+    import tempfile
+    with tempfile.TemporaryDirectory() as _td:
+        globals()["_STATE_PATH"] = Path(_td) / "holding_state.json"
+        save_holding_state({"005930": {"high_price": 60000}})
+        _no_leftover_tmp = not globals()["_STATE_PATH"].with_suffix(".json.tmp").exists()
+        _final_ok = globals()["_STATE_PATH"].exists()
+    globals()["_STATE_PATH"] = _orig_state_path
+    print(f"  {'✅' if _final_ok and _no_leftover_tmp else '❌'} 저장 후 최종 파일 존재={_final_ok}, "
+          f"임시파일(.json.tmp) 잔존={not _no_leftover_tmp}\n")
 
     print("="*72)
 

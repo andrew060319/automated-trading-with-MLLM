@@ -8,8 +8,9 @@ pending_orders.json 을 읽어 실제 매도·매수를 체결한다 — 분석/
 
 흐름:
   0. 인증(VPS) + 모의투자 확인
-  1. pending_orders.json 읽기 — target_date가 오늘이 아니면(주말 등으로 stale)
-     실행하지 않는다 (지난 pending 잘못 실행 방지).
+  1. pending_orders.json 읽기 — target_date <= 오늘(공휴일로 하루 밀린 경우 포함)이고
+     analysis_date가 STALE_MAX_DAYS 이내면 실행한다. target_date가 미래이거나
+     analysis_date가 너무 오래됐으면 실행하지 않는다 (지난 pending 잘못 실행 방지).
   2. 매도 먼저: pending의 sells를 실제 계좌 잔고 기준으로 즉시 시장가 매도
      (seller.execute_sell 재사용). 성공분만 holding_state에서 제거한다.
   3. 레짐 재확인: 코스닥 20일선을 지금 다시 조회한다 (trader._check_market_regime
@@ -79,9 +80,46 @@ def _load_pending() -> dict | None:
         return None
 
 
-def _target_date_ok(pending: dict, today_str: str) -> bool:
-    """target_date가 오늘인지 확인 (지난 pending 잘못 실행 방지용 순수 함수)."""
-    return pending.get("target_date") == today_str
+STALE_MAX_DAYS = 4   # analysis_date가 오늘부터 이 캘린더일수를 넘게 지나면 실행 안 함
+
+
+def _target_date_ok(pending: dict, today_str: str,
+                     stale_max_days: int = STALE_MAX_DAYS) -> tuple[bool, str]:
+    """pending을 오늘 실행해도 되는지 판정 (순수 함수, datetime.now() 호출 없음).
+
+    evening_batch._next_trading_day()는 공휴일 미반영이라 캘린더상 다음 평일을
+    target_date로 잡는다. 예: 금요일 저녁 target=월요일인데 월요일이 공휴일이면,
+    화요일 아침에도 pending의 target_date(월요일)는 여전히 "지나간" 날짜다.
+    target_date == 오늘만 허용하면 이런 경우 영구히 stale 판정되어 매도(특히
+    기간하드캡) 판단이 다음날 evening_batch가 pending을 덮어쓸 때까지 유실된다.
+
+    조건:
+      (a) target_date <= today_str  — 오늘이거나 지나간 target(공휴일로 밀린 경우 포함).
+          target_date > today_str(미래 target)는 정상 시나리오가 아니므로 거부.
+      (b) analysis_date가 stale_max_days 캘린더일 이내 — 너무 오래된 pending이
+          (a)만으로 무한정 실행되는 것을 막는 상한. 파싱 실패 시 안전하게 거부.
+
+    Returns:
+        (실행가능 여부, 사유 코드) — 사유: "ok" | "future_target" | "no_target" |
+        "stale_analysis" | "bad_analysis_date"
+    """
+    target_date = pending.get("target_date")
+    if not target_date:
+        return False, "no_target"
+    if target_date > today_str:
+        return False, "future_target"
+
+    analysis_date = pending.get("analysis_date")
+    try:
+        d_analysis = datetime.strptime(analysis_date, "%Y-%m-%d").date()
+        d_today    = datetime.strptime(today_str, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return False, "bad_analysis_date"
+
+    if (d_today - d_analysis).days > stale_max_days:
+        return False, "stale_analysis"
+
+    return True, "ok"
 
 
 def _archive_pending(pending: dict) -> None:
@@ -258,12 +296,18 @@ def run_morning_execute() -> dict:
         _save_run_summary(summary)
         return summary
 
-    if not _target_date_ok(pending, date_str):
-        logger.warning("pending_orders.json target_date(%s) != 오늘(%s) — stale, 실행 안 함",
-                       pending.get("target_date"), date_str)
-        summary["errors"].append(
-            f"target_date 불일치: {pending.get('target_date')} != {date_str}"
-        )
+    ok, reason = _target_date_ok(pending, date_str)
+    if not ok:
+        _reason_msg = {
+            "no_target":         "target_date 없음(스키마 이상)",
+            "future_target":     f"target_date({pending.get('target_date')})가 미래 — 오늘({date_str})보다 나중",
+            "bad_analysis_date": f"analysis_date({pending.get('analysis_date')}) 파싱 실패",
+            "stale_analysis":    (f"analysis_date({pending.get('analysis_date')})가 "
+                                   f"{STALE_MAX_DAYS}일 넘게 지남 — 너무 오래된 pending"),
+        }.get(reason, reason)
+        logger.warning("pending_orders.json 실행 보류 (%s): target_date=%s analysis_date=%s 오늘=%s",
+                       _reason_msg, pending.get("target_date"), pending.get("analysis_date"), date_str)
+        summary["errors"].append(f"target_date 검증 실패({reason}): {_reason_msg}")
         _save_run_summary(summary)
         return summary
 
@@ -318,13 +362,42 @@ def _run_tests() -> None:
     # ── [1] target_date 검증 ──────────────────────────────────────────
     print("─"*60)
     print("  [1] target_date 검증 (지난 pending 잘못 실행 방지)")
-    today = "2026-07-20"
-    ok1 = _target_date_ok({"target_date": "2026-07-20"}, today) is True
-    ok2 = _target_date_ok({"target_date": "2026-07-17"}, today) is False
-    ok3 = _target_date_ok({}, today) is False
-    print(f"  {'✅' if ok1 else '❌'} target_date == 오늘 → 실행 대상")
-    print(f"  {'✅' if ok2 else '❌'} target_date != 오늘(지난 pending) → 실행 안 함")
-    print(f"  {'✅' if ok3 else '❌'} target_date 없음(스키마 이상) → 실행 안 함")
+    today = "2026-07-21"   # 화요일 가정 (월요일이 공휴일이었던 시나리오)
+
+    # A. target==오늘, analysis 이틀 전 → True
+    okA, reasonA = _target_date_ok(
+        {"target_date": "2026-07-21", "analysis_date": "2026-07-19"}, today)
+    print(f"  {'✅' if okA and reasonA == 'ok' else '❌'} A. target==오늘, analysis 이틀 전 "
+          f"→ 실행 대상 (결과: ok={okA}, reason={reasonA})")
+
+    # B. 핵심 케이스 — target 어제(월요일 공휴일로 밀림), analysis 이틀 전 → True
+    okB, reasonB = _target_date_ok(
+        {"target_date": "2026-07-20", "analysis_date": "2026-07-17"}, today)
+    print(f"  {'✅' if okB and reasonB == 'ok' else '❌'} B. target 어제(공휴일로 밀림), "
+          f"analysis 이틀 전 → 실행 대상 (결과: ok={okB}, reason={reasonB})")
+
+    # C. target 지난주, analysis도 지난주(STALE_MAX_DAYS 초과) → False
+    okC, reasonC = _target_date_ok(
+        {"target_date": "2026-07-14", "analysis_date": "2026-07-13"}, today)
+    print(f"  {'✅' if not okC and reasonC == 'stale_analysis' else '❌'} C. target/analysis "
+          f"모두 지난주(상한 초과) → 실행 안 함 (결과: ok={okC}, reason={reasonC})")
+
+    # D. target 미래 → False
+    okD, reasonD = _target_date_ok(
+        {"target_date": "2026-07-22", "analysis_date": "2026-07-21"}, today)
+    print(f"  {'✅' if not okD and reasonD == 'future_target' else '❌'} D. target 미래 "
+          f"→ 실행 안 함 (결과: ok={okD}, reason={reasonD})")
+
+    # E. analysis_date 파싱 불가 → False
+    okE, reasonE = _target_date_ok(
+        {"target_date": "2026-07-21", "analysis_date": "not-a-date"}, today)
+    print(f"  {'✅' if not okE and reasonE == 'bad_analysis_date' else '❌'} E. analysis_date "
+          f"파싱 불가 → 실행 안 함 (결과: ok={okE}, reason={reasonE})")
+
+    # F. target_date 없음(스키마 이상) → False
+    okF, reasonF = _target_date_ok({}, today)
+    print(f"  {'✅' if not okF and reasonF == 'no_target' else '❌'} F. target_date 없음 "
+          f"→ 실행 안 함 (결과: ok={okF}, reason={reasonF})")
 
     # ── [2] ATR 역산 (atr_pct × price_at_decision) ────────────────────
     print()

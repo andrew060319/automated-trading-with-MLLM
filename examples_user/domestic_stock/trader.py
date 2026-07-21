@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import time
 from datetime import datetime
@@ -208,6 +209,29 @@ def _classify_gap(gap: float) -> str | None:
     return None
 
 
+def _dedup_decisions_by_code(decisions: list[dict]) -> list[dict]:
+    """decisions를 code 기준으로 dedup. 같은 code가 여럿이면 timestamp가 가장 최신인
+    것을 남긴다. timestamp가 없거나(evening 경로) 동률이면 마지막에 나온 것을 남기는
+    stable last-wins로 처리한다. code가 빈 문자열인 항목은 매수 불가하므로 제외한다.
+
+    decisions/{date}.jsonl이 append 전용이라 같은 날 evening_batch를 재실행하거나
+    trader.py/llm_analyzer.py를 여러 번 돌리면 같은 code가 중복 적재될 수 있다 —
+    morning_execute가 이 파일을 통째로 재로드하므로 select_candidates 진입 시점에
+    한 번 걸러줘야 execute_orders 큐가 자동으로 유일해진다.
+    """
+    best: dict[str, dict] = {}
+    best_ts: dict[str, str] = {}
+    for d in decisions:
+        code = str(d.get("code", ""))
+        if not code:
+            continue
+        ts = str(d.get("timestamp", ""))
+        if code not in best or ts >= best_ts[code]:
+            best[code] = d
+            best_ts[code] = ts
+    return list(best.values())
+
+
 def _release_theme(theme_counts: dict, theme: str) -> None:
     """테마 카운트 반환 (스킵된 종목의 테마 슬롯을 돌려줌)."""
     if theme and theme != "none":
@@ -229,7 +253,13 @@ def _take_backfill(theme_counts: dict, backfill_pool: list[dict]) -> dict | None
 
 
 def _record_buy_atr(code: str, buy_price: float, buy_atr: float, date_str: str) -> None:
-    """매수 직후 holding_state에 buy_price/buy_atr 기록 (셀러 손절선 기준점)."""
+    """매수 직후 holding_state에 buy_price/buy_atr 기록 (셀러 손절선 기준점).
+
+    원자적 쓰기(임시파일 + os.replace): seller/poller가 같은 파일을 동시에 저장해도
+    파일이 반쯤 쓰인 상태로 남지 않게 한다(trader.py는 seller를 import하지 않으므로
+    seller.save_holding_state()와 동일한 패턴을 여기 인라인으로 둔다 — 중복 정의가
+    아니라 순환 임포트 회피를 위한 동일 패턴 반복).
+    """
     try:
         state: dict = {}
         if _STATE_PATH.exists():
@@ -244,8 +274,10 @@ def _record_buy_atr(code: str, buy_price: float, buy_atr: float, date_str: str) 
         })
         state[code] = entry
         _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with _STATE_PATH.open("w", encoding="utf-8") as f:
+        tmp_path = _STATE_PATH.with_suffix(".json.tmp")
+        with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, _STATE_PATH)
         logger.debug("  buy_atr 기록: %s atr=%.1f", code, buy_atr)
     except Exception as e:
         logger.warning("  buy_atr 기록 실패: %s — %s", code, e)
@@ -340,6 +372,8 @@ def select_candidates(decisions: list[dict]) -> dict:
         }
     """
     _assert_vps()
+
+    decisions = _dedup_decisions_by_code(decisions)
 
     def _score(d: dict) -> int:
         """LLM score 방어적 캐스팅. None/문자열("72.5")/정수 모두 안전하게 처리."""
@@ -830,6 +864,44 @@ def _run_tests() -> None:
     evening_skips_execute = "execute_orders(" not in evening_src
     print(f"  {'✅' if evening_calls_select else '❌'} evening_batch.py가 select_candidates()를 호출함")
     print(f"  {'✅' if evening_skips_execute else '❌'} evening_batch.py는 execute_orders()를 호출하지 않음 (주문 없음)")
+
+    # ── 6. select_candidates() 진입 시 code 기준 dedup ───────────
+    print()
+    print("─"*64)
+    print("  [6] decisions code 기준 dedup (_dedup_decisions_by_code, API 없음)")
+
+    # A. 같은 code, timestamp만 다름 → 최신 timestamp만 채택
+    dec_a = [
+        {"code": "005930", "name": "삼성전자", "direction": "long", "score": 70,
+         "timestamp": "2026-07-21T10:00:00"},
+        {"code": "005930", "name": "삼성전자", "direction": "long", "score": 75,
+         "timestamp": "2026-07-21T16:03:19"},   # 재실행분 — 이게 남아야 함
+    ]
+    res_a = _dedup_decisions_by_code(dec_a)
+    ok_a  = (len(res_a) == 1 and res_a[0]["timestamp"] == "2026-07-21T16:03:19"
+             and res_a[0]["score"] == 75)
+    print(f"  A. 같은 code 2건(timestamp만 다름) → 1건, 최신 timestamp 채택: "
+          f"{'✅' if ok_a else '❌'}  결과={res_a}")
+
+    # B. timestamp 없음(evening 경로) → stable last-wins (나중 것이 남음)
+    dec_b = [
+        {"code": "086790", "name": "하나금융지주A", "direction": "long", "score": 60},
+        {"code": "086790", "name": "하나금융지주B", "direction": "long", "score": 65},
+    ]
+    res_b = _dedup_decisions_by_code(dec_b)
+    ok_b  = (len(res_b) == 1 and res_b[0]["name"] == "하나금융지주B")
+    print(f"  B. timestamp 없음, 동률 → 마지막 것 채택(stable last-wins): "
+          f"{'✅' if ok_b else '❌'}  결과={res_b}")
+
+    # C. code 빈 문자열 → dedup 대상 제외(버림)
+    dec_c = [
+        {"code": "", "name": "코드없음", "direction": "long", "score": 90},
+        {"code": "005380", "name": "현대차", "direction": "long", "score": 80},
+    ]
+    res_c = _dedup_decisions_by_code(dec_c)
+    ok_c  = ([d["code"] for d in res_c] == ["005380"])
+    print(f"  C. 빈 code 항목 제외: {'✅' if ok_c else '❌'}  "
+          f"결과 code들={[d['code'] for d in res_c]}")
 
     print()
     print("="*64)

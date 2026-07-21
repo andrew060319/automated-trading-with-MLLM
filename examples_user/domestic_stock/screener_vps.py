@@ -40,7 +40,11 @@ from news_collector import get_stock_news
 #   스크리너 = 알파 발굴기가 아니라 LLM이 볼 후보를 넓게 담는 "리콜 장치".
 #   점수 튜닝보다 게이트(자격요건)로 부적격 종목을 걸러내는 데 집중한다.
 MIN_TRADE_AMOUNT  = 100_0000_0000    # 거래대금 하한선 (원): 100억
-MIN_MARKET_CAP    = 1000_0000_0000   # 시가총액 하한선 (원): 1000억
+MIN_MARKET_CAP    = 1000_0000_0000   # 시가총액 하한선 (원): 1000억 — 유동성/체결품질 방어선(잡주 컷 아님)
+MAX_MARKET_CAP    = 1_0000_0000_0000  # 시가총액 상한선 (원): 1조 — 중소형 상한.
+                                      # 대형주 유입 차단 + 코스닥 레짐 벤치마크(REGIME_INDEX="1001")와
+                                      # 유니버스 정합. DRY_RUN 관찰하며 조정하는 값 — 좁게 시작(1조),
+                                      # 종목이 과도하게 마르면 상향 조정.
 
 # ── ATR(변동성) 게이트 ───────────────────────────────────────────
 #   변동성은 수익 팩터가 아니라 리스크 지표 → 점수에서 제거하고 게이트로만 사용.
@@ -224,8 +228,13 @@ def apply_gate(df: pd.DataFrame) -> pd.DataFrame:
 
     df['market_cap'] = mktcaps
     before = len(df)
-    df = df[df['market_cap'] >= MIN_MARKET_CAP].copy()
-    logger.info("시가총액 필터: %d → %d종목 (하한 %.0f억)", before, len(df), MIN_MARKET_CAP / 1e8)
+    df = df[(df['market_cap'] >= MIN_MARKET_CAP) &
+            (df['market_cap'] <= MAX_MARKET_CAP)].copy()
+    logger.info("시가총액 필터: %d → %d종목 (하한 %.0f억 ~ 상한 %.0f억)",
+                before, len(df), MIN_MARKET_CAP / 1e8, MAX_MARKET_CAP / 1e8)
+    if before > 0 and len(df) < TOP_N:
+        logger.warning("시가총액 필터 통과 %d종목 < TOP_N(%d) — 억지로 채우지 않고 있는 만큼만 진행",
+                       len(df), TOP_N)
     return df
 
 
@@ -622,7 +631,8 @@ def print_result(df: pd.DataFrame, ts: datetime) -> None:
 
     print(f"\n{'='*W}")
     print(f"  KIS 국내주식 스크리너  |  기준시각: {ts.strftime('%Y-%m-%d %H:%M')}")
-    print(f"  거래대금 ≥ {MIN_TRADE_AMOUNT/1e8:.0f}억  |  시총 ≥ {MIN_MARKET_CAP/1e8:.0f}억  |  상위 {TOP_N}종목")
+    print(f"  거래대금 ≥ {MIN_TRADE_AMOUNT/1e8:.0f}억  |  "
+          f"시총 {MIN_MARKET_CAP/1e8:.0f}억~{MAX_MARKET_CAP/1e8:.0f}억  |  상위 {TOP_N}종목")
     print(f"  ATR 게이트 {ATR_GATE_MIN:.0%}~{ATR_GATE_MAX:.0%}  |  "
           f"점수 팩터(각 1/3, percentile rank): 거래량급증 · 5일수익률 · 20일고점근접")
     print(f"  정배열 보너스 +{W_MA_ALIGN_BONUS}  |  수급 가점 ×{W_SUPPLY} ({SUPPLY_DAYS}일)")
@@ -712,5 +722,54 @@ def main():
     return result
 
 
+# ── 필터 검증 테스트 (가짜 데이터, python screener_vps.py test) ─────────
+
+def _run_tests() -> None:
+    """시가총액 게이트(하한·상한) 경계값을 가짜 데이터로 검증. 실제 API 호출 없음."""
+    print(f"\n{'='*64}\n  screener_vps.py 필터 검증\n{'='*64}")
+    print(f"  MIN_MARKET_CAP={MIN_MARKET_CAP/1e8:.0f}억  MAX_MARKET_CAP={MAX_MARKET_CAP/1e8:.0f}억\n")
+
+    print("─"*64)
+    print("  [1] 시가총액 게이트 (하한 미만 / 구간 내 / 상한 초과 / 경계값)")
+
+    fake_caps = {
+        "A001": MIN_MARKET_CAP - 100_0000_0000,   # 하한 미만(900억) → 제외
+        "B001": 5000_0000_0000,                    # 구간 내(5000억) → 통과
+        "C001": MAX_MARKET_CAP + 100_0000_0000,   # 상한 초과(1.1조) → 제외
+        "D001": MIN_MARKET_CAP,                    # 하한 경계(정확히 1000억) → 통과(>=)
+        "E001": MAX_MARKET_CAP,                    # 상한 경계(정확히 1조) → 통과(<=)
+    }
+    fake_df = pd.DataFrame({
+        "iscd":         list(fake_caps.keys()),
+        "trade_amount": [200_0000_0000] * len(fake_caps),   # 전부 거래대금 필터는 통과
+    })
+
+    _orig_get_market_cap_won = globals()["get_market_cap_won"]
+    _orig_api_delay          = globals()["API_DELAY"]
+    globals()["get_market_cap_won"] = lambda iscd: fake_caps[iscd]
+    globals()["API_DELAY"] = 0   # 테스트 중 딜레이 제거
+    try:
+        result = apply_gate(fake_df)
+    finally:
+        globals()["get_market_cap_won"] = _orig_get_market_cap_won
+        globals()["API_DELAY"] = _orig_api_delay
+
+    passed = set(result["iscd"])
+    expect = {"B001", "D001", "E001"}
+    ok = passed == expect
+    print(f"  {'✅' if ok else '❌'} 통과 종목: {sorted(passed)}  (기대: {sorted(expect)})")
+    print(f"      A001(하한미만 900억) 제외: {'✅' if 'A001' not in passed else '❌'}")
+    print(f"      B001(구간내 5000억) 포함: {'✅' if 'B001' in passed else '❌'}")
+    print(f"      C001(상한초과 1.1조) 제외: {'✅' if 'C001' not in passed else '❌'}")
+    print(f"      D001(하한 경계 1000억, >=) 포함: {'✅' if 'D001' in passed else '❌'}")
+    print(f"      E001(상한 경계 1조, <=) 포함: {'✅' if 'E001' in passed else '❌'}")
+
+    print()
+    print("="*64)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "test":
+        _run_tests()
+        raise SystemExit(0)
     main()
